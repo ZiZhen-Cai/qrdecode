@@ -433,25 +433,320 @@ def crc32(data):
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
-class Rebuilder(object):
+# ==================== 协议 v2：LT 喷泉码（与 encode.py / decode.py 严格一致，勿单独修改） ====================
+
+_V2_CHARS = {"L": 4296, "M": 3391, "Q": 2420, "H": 1852}   # v40 字母数字容量
+_V2_MASK64 = (1 << 64) - 1
+_V2_P53 = 1 << 53
+
+
+class _V2Rng(object):
+    """splitmix64：跨平台跨版本完全确定的伪随机（喷泉码组成必须两端一致）。"""
+    __slots__ = ("s",)
+
+    def __init__(self, seed):
+        self.s = (int(seed) ^ 0x9E3779B97F4A7C15) & _V2_MASK64
+
+    def next(self):
+        self.s = (self.s + 0x9E3779B97F4A7C15) & _V2_MASK64
+        z = self.s
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _V2_MASK64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _V2_MASK64
+        return z ^ (z >> 31)
+
+
+def _v2_degree(rng, K):
+    """修复帧的 XOR 度数分布（纯整数运算，保证各端一致）。
+
+    度数 = 该帧参与异或的源块数。小度数占比约 2/3 保证剥离解码持续有起点，
+    高度数尾（K/12、K/4）保证每个块被足够多的修复帧覆盖
+    （丢帧率 p 下块存活率 ≈ 1 - p^(覆盖数)）。
+    """
+    if K <= 2:
+        return max(1, K)
+    r = rng.next() >> 11
+    P = _V2_P53
+    if r < P * 20 // 100:
+        return 1
+    if r < P * 32 // 100:
+        return 2
+    if r < P * 41 // 100:
+        return 3
+    if r < P * 48 // 100:
+        return 4
+    if r < P * 54 // 100:
+        return 5
+    if r < P * 59 // 100:
+        return 6
+    if r < P * 64 // 100:
+        return 8
+    if r < P * 68 // 100:
+        return 10
+    if r < P * 72 // 100:
+        return 12
+    if r < P * 75 // 100:
+        return 15
+    if r < P * 85 // 100:
+        return max(2, K // 12)
+    return max(2, K // 4)
+
+
+def _v2_composition(seed, idx, K):
+    """帧 idx 参与哪些源块（idx<K 即系统帧：源块本身）。"""
+    if idx < K:
+        return (idx,)
+    rng = _V2Rng(seed * 1000003 + idx)
+    d = _v2_degree(rng, K)
+    out = []
+    seen = set()
+    while len(out) < d:
+        b = rng.next() % K
+        if b not in seen:
+            seen.add(b)
+            out.append(b)
+    return tuple(out)
+
+
+def _v2_b32(text):
+    """base32 解码（帧内不带填充 '='，按 8 字符补齐）。"""
+    return base64.b32decode(text + "=" * ((-len(text)) % 8))
+
+
+def _v2_solve(rows):
+    """GF(2) 高斯消元兜底：剥离解码停滞时解剩余线性方程组。
+
+    rows: [(set(未解块下标), int 值)]，每个未知数是一个源块。
+    返回 {块下标: int 值}；方程不足/矛盾返回 None。
+    只处理小块残余（调用方限制未解块数），代价可忽略。
+    """
+    work = []
+    unknowns = set()
+    for comp, val in rows:
+        bits = 0
+        for b in comp:
+            bits |= 1 << b
+            unknowns.add(b)
+        work.append([bits, val])
+    n = len(work)
+    pivot = 0
+    for col in sorted(unknowns):
+        piv = None
+        for r in range(pivot, n):
+            if (work[r][0] >> col) & 1:
+                piv = r
+                break
+        if piv is None:
+            return None                     # 有块无任何方程约束
+        work[pivot], work[piv] = work[piv], work[pivot]
+        pb, pv = work[pivot]
+        for r in range(n):
+            if r != pivot and (work[r][0] >> col) & 1:
+                work[r][0] ^= pb
+                work[r][1] ^= pv
+        pivot += 1
+    out = {}
+    for bits, val in work:
+        if bits == 0:
+            if val != 0:
+                return None                 # 矛盾（帧数据异常）
+            continue
+        if bits & (bits - 1):               # 剩余多未知数，仍解不出
+            return None
+        out[bits.bit_length() - 1] = val
+    return out
+
+
+class FountainDecoder(object):
+    """LT 喷泉码剥离解码器：任意顺序喂帧，收满 K 块即完成。
+
+    数据帧 QD2:<seed>:<K>:<size>:<crc>:<idx>:<b32payload>
+    系统帧（idx<K）直接得源块；修复帧按 _v2_composition 还原组成后做异或消元。
+    """
+
     def __init__(self):
-        self.header = None
-        self.chunks = {}
+        self.K = None
+        self.seed = None
+        self.size = None
+        self.crc = ""
+        self.block_size = 0
+        self.blocks = {}        # 已解出源块 idx -> int
+        self.symbols = {}       # 未解符号 idx -> [set(剩余组成), int 值]
+        self.by_block = {}      # 源块 -> 仍引用它的符号 idx 集合
+        self._ids = set()       # 已收帧 idx（去重）
+
+    def feed_frame(self, seed, K, size, crc, idx, payload):
+        if self.K is None:
+            self.K, self.seed, self.size, self.crc = K, seed, size, crc
+        elif self.K != K or self.seed != seed:
+            return                       # 不是本次文件的帧
+        if idx in self._ids:
+            return                       # 重复帧
+        self._ids.add(idx)
+        try:
+            val = int.from_bytes(payload, "little")
+        except Exception:
+            return
+        if not self.block_size:
+            self.block_size = len(payload)   # 块尺寸以帧载荷为准（不能由 size/K 反推）
+        self._add(idx, _v2_composition(seed, idx, self.K), val)
+        if not self.is_done() and self._stalled():
+            self._try_ge()
+
+    def _stalled(self):
+        """剥离是否停滞：有待解符号但没有任何度 1 入口。"""
+        if not self.symbols:
+            return False
+        for s, _v in self.symbols.values():
+            if len(s) == 1:
+                return False
+        return True
+
+    _GE_MAX_UNKNOWN = 384     # 残余块超过该值不做高斯消元（等更多帧）
+
+    def _try_ge(self):
+        """剥离停滞 → GF(2) 高斯消元兜底（残余通常很少，代价可忽略）。
+
+        只接受**全部未知块都解出**的结果：部分解说明方程组仍缺信息，
+        此时若清空符号表会丢掉已有方程，导致永远解不完。
+        """
+        unknown = set()
+        for s, _v in self.symbols.values():
+            unknown |= s
+        if not unknown or len(unknown) > self._GE_MAX_UNKNOWN:
+            return
+        solved = _v2_solve([(s, v) for s, v in self.symbols.values()])
+        if not solved or len(solved) < len(unknown):
+            return
+        for b, v in solved.items():
+            self.blocks[b] = v
+        self.symbols.clear()
+        self.by_block.clear()
+
+    def _add(self, idx, comp, val):
+        pending = []
+        for b in comp:
+            known = self.blocks.get(b)
+            if known is None:
+                pending.append(b)
+            else:
+                val ^= known
+        if not pending:
+            return                       # 全已知：冗余帧
+        if len(pending) == 1:
+            self._resolve(pending[0], val)
+            return
+        self.symbols[idx] = [set(pending), val]
+        for b in pending:
+            self.by_block.setdefault(b, set()).add(idx)
+
+    def _resolve(self, b, val):
+        """解出一个块后做链式消元（迭代，避免深递归）。"""
+        stack = [(b, val)]
+        while stack:
+            b, val = stack.pop()
+            if b in self.blocks:
+                continue
+            self.blocks[b] = val
+            for sid in list(self.by_block.pop(b, ())):
+                entry = self.symbols.pop(sid, None)
+                if entry is None:
+                    continue
+                s, v = entry
+                s.discard(b)
+                v ^= val
+                if not s:
+                    continue
+                if len(s) == 1:
+                    stack.append((next(iter(s)), v))
+                else:
+                    self.symbols[sid] = [s, v]
+
+    def received(self):
+        return len(self._ids)
+
+    def is_done(self):
+        return self.K is not None and len(self.blocks) >= self.K
+
+    def data(self):
+        """按源块顺序拼回文件（截断到 size）。未齐抛 ValueError。"""
+        if not self.is_done():
+            raise ValueError("数据块未收齐（已解 %d/%d 块）"
+                             % (len(self.blocks), self.K))
+        bs = self.block_size
+        out = bytearray()
+        for i in range(self.K):
+            out += self.blocks[i].to_bytes(bs, "little")
+        return bytes(out[:self.size])
+
+
+def _v2_parse_data(text):
+    """QD2:seed:K:size:crc:idx:payload -> tuple 或 None。"""
+    try:
+        parts = text.split(":")
+        if len(parts) != 7 or parts[0] != "QD2":
+            return None
+        seed, K, size, crc, idx = (int(parts[1]), int(parts[2]), int(parts[3]),
+                                   parts[4].upper(), int(parts[5]))
+        return seed, K, size, crc, idx, _v2_b32(parts[6])
+    except Exception:
+        return None
+
+
+def _v2_parse_header(text):
+    """QRH2:seed:K:size:crc:b32(name) -> dict 或 None。"""
+    try:
+        parts = text.split(":", 5)
+        if len(parts) != 6 or parts[0] != "QRH2":
+            return None
+        try:
+            name = _v2_b32(parts[5]).decode("utf-8", "replace")
+        except Exception:
+            name = ""
+        return {"seed": int(parts[1]), "total": int(parts[2]),
+                "size": int(parts[3]), "crc": parts[4].upper(),
+                "name": name, "md5": None}
+    except Exception:
+        return None
+
+class Rebuilder(object):
+    """双协议聚合：v1(QRH/QRD，必须收齐) + v2(QD2/QRH2，喷泉码可乱序丢帧)。"""
+
+    def __init__(self):
+        self.header = None      # v1/v2 头帧信息（含文件名）
+        self.chunks = {}        # v1: seq -> bytes
         self.seen = set()
+        self.total = None       # v1: 总帧数；v2: 源块数 K
+        self.f = FountainDecoder()
+        self.v2 = False
 
     def feed(self, text):
-        text = (text or '').strip()
-        if text.startswith('QRH|'):
-            p = text.split('|')
+        t = (text or '').strip()
+        if t.startswith('QD2:'):
+            p = _v2_parse_data(t)
+            if p:
+                self.f.feed_frame(*p)
+                self.v2 = True
+                self.total = self.f.K
+            return
+        if t.startswith('QRH2:'):
+            h = _v2_parse_header(t)
+            if h:
+                self.header = h
+                self.total = h['total']
+            return
+        if t.startswith('QRH|'):
+            p = t.split('|')
             if len(p) >= 6:
                 self.header = {'size': int(p[1]), 'total': int(p[2]),
                                'crc': p[3], 'name': '|'.join(p[5:])}
             else:
                 self.header = {'size': int(p[1]), 'total': int(p[2]),
                                'crc': p[3], 'name': '|'.join(p[4:])}
-        elif text.startswith('QRD|'):
-            q = text.split('|')
+            self.total = self.header['total']
+        elif t.startswith('QRD|'):
+            q = t.split('|')
             seq = int(q[1])
+            self.total = int(q[2])
             if seq not in self.seen:
                 try:
                     self.chunks[seq] = base64.b64decode(q[3])
@@ -460,14 +755,26 @@ class Rebuilder(object):
                     pass  # 坏帧丢弃，GIF 循环 / 重扫会补上
 
     def progress(self):
+        if self.v2:
+            return len(self.f.blocks), (self.f.K or 0)
         if not self.header:
             return 0, '等待头帧…'
         return len(self.seen), self.header['total']
 
     def is_done(self):
+        if self.v2:
+            return self.f.is_done()
         return self.header is not None and len(self.seen) >= self.header['total']
 
     def rebuild(self):
+        if self.v2:
+            data = self.f.data()
+            want = (self.header or {}).get('crc') or self.f.crc
+            got = format(crc32(data), '08X')
+            if want and got != want.upper():
+                raise RuntimeError('CRC32 校验失败')
+            name = (self.header or {}).get('name') or 'restored_noheader.bin'
+            return data, name
         if not self.header:
             raise RuntimeError('未收到头帧(QRH)')
         miss = [i for i in range(1, self.header['total'] + 1) if i not in self.seen]
