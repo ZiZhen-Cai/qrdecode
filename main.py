@@ -496,7 +496,8 @@ def _v2_composition(seed, idx, K):
     if idx < K:
         return (idx,)
     rng = _V2Rng(seed * 1000003 + idx)
-    d = _v2_degree(rng, K)
+    # 度数必须 <= 块数：否则"取 d 个互不相同的块"会死循环（K 很小时必现）
+    d = min(_v2_degree(rng, K), K)
     out = []
     seen = set()
     while len(out) < d:
