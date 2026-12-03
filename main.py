@@ -827,14 +827,20 @@ def _zxing_scan(pil_img):
     """
     if _ZXING.get('off'):
         return None
-    try:
-        if not _ZXING:
+    if not _ZXING:
+        # 类加载单独处理：缺依赖时一次性标记关闭，别每帧都抛异常
+        try:
             from jnius import autoclass
             _ZXING.update(
                 reader=autoclass('com.google.zxing.qrcode.QRCodeReader'),
                 src=autoclass('com.google.zxing.PlanarYUVLuminanceSource'),
                 bmp=autoclass('com.google.zxing.BinaryBitmap'),
                 hb=autoclass('com.google.zxing.common.HybridBinarizer'))
+        except Exception as e:
+            _ZXING['off'] = True
+            print('[warn] ZXing 不可用（APK 缺 core 依赖）:', str(e)[:120])
+            return None
+    try:
         img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
         w, h = img.size
         # 灰度字节即 Y 平面，可直接交给 PlanarYUVLuminanceSource
@@ -842,11 +848,7 @@ def _zxing_scan(pil_img):
         bmp = _ZXING['bmp'](_ZXING['hb'](src))
         text = _ZXING['reader']().decode(bmp).getText()
         return text or None
-    except Exception as e:
-        msg = str(e)
-        if 'ClassNotFound' in msg or 'NoClassDefFound' in msg:
-            _ZXING['off'] = True
-            print('[warn] ZXing 不可用（APK 缺 core 依赖）:', msg[:100])
+    except Exception:
         return None
 
 
