@@ -7,7 +7,7 @@ source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,gif,otf,ttf
 source.include_patterns = assets/*,images/*.png
 
-version = 2.1
+version = 2.2
 
 # 依赖：kivy 界面 + pillow 读 GIF + zbarlight(zbar) 解码二维码 + plyer 选文件/分享
 requirements = python3,kivy,pillow,zbarlight,plyer
@@ -21,6 +21,9 @@ android.permissions = INTERNET,READ_EXTERNAL_STORAGE,READ_MEDIA_VIDEO,READ_MEDIA
 android.api = 33
 android.minapi = 21
 android.archs = arm64-v8a
+
+# ZXing core（纯 Java，无原生库）：zbar 读不出的高版本密集二维码由它兜底
+android.gradle_dependencies = com.google.zxing:core:3.5.3
 
 # 打包优化
 android.accept_sdk_license = True

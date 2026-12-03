@@ -35,7 +35,7 @@ except ImportError:
     _m = types.ModuleType('pkg_resources')
 
     class _Dist(object):
-        version = '2.1'
+        version = '2.2'
 
     _m.get_distribution = lambda *a, **k: _Dist()
     sys.modules['pkg_resources'] = _m
@@ -60,11 +60,14 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _META_DURATION = 9
 _META_FRAME_COUNT = 32
 
-# 解码提速：长边超过该值的帧先降采样再识别（二维码每格仍有约 5px，
-# 识别率基本无损；拍摄时让二维码占画面大一些更稳）
-_MAX_SIDE = 1280
+# 解码时帧的长边上限。v2 帧是 QR v20~v40 的高密度码，缩到 1280 会让
+# 单模块只剩 3~6px，zbar 直接读不出（真机实测）；1920 可保住 1080p 原图。
+_MAX_SIDE = 1920
 # 并行解码 worker 数上限（fork 子进程，真正吃满多核；失败自动回退单线程）
 _MAX_WORKERS = 4
+
+# fork 子进程里不能碰 JNI，worker 内只允许 zbar（Python 侧解码器）
+_WORKER_MODE = False
 
 
 # ==================== 字体 ====================
@@ -719,9 +722,12 @@ class Rebuilder(object):
         self.total = None       # v1: 总帧数；v2: 源块数 K
         self.f = FountainDecoder()
         self.v2 = False
+        self.frames = 0         # 成功识别出二维码的帧数（诊断用）
 
     def feed(self, text):
         t = (text or '').strip()
+        if t:
+            self.frames += 1
         if t.startswith('QD2:'):
             p = _v2_parse_data(t)
             if p:
@@ -791,28 +797,75 @@ class Rebuilder(object):
 
 # ==================== 二维码识别 ====================
 
-def decode_qr(pil_img):
-    """对 PIL Image 做二维码识别，返回文本或 None。
-
-    长边超过 _MAX_SIDE 的帧先降采样再识别：像素量减 40~60%，
-    二维码每格仍有约 5px，识别率基本无损。
-    """
+def _zbar_scan(pil_img, max_side=None):
+    """zbar 识别一次（max_side=None 表示用原分辨率）。"""
     try:
         img = pil_img if pil_img.mode in ('L', 'RGB') else pil_img.convert('RGB')
-        m = max(img.size)
-        if m > _MAX_SIDE:
-            r = _MAX_SIDE / float(m)
-            img = img.resize((max(1, int(img.width * r)),
-                              max(1, int(img.height * r))), Image.BILINEAR)
+        if max_side:
+            m = max(img.size)
+            if m > max_side:
+                r = max_side / float(m)
+                img = img.resize((max(1, int(img.width * r)),
+                                  max(1, int(img.height * r))), Image.BILINEAR)
         if img.mode != 'L':
-            img = img.convert('L')   # draft 已输出 L 时跳过转换
+            img = img.convert('L')
         img.load()
         codes = zbarlight.scan_codes('qrcode', img)
     except Exception:
         return None
-    if codes:
-        return codes[0].decode('utf-8', errors='ignore')
-    return None
+    return codes[0].decode('utf-8', errors='ignore') if codes else None
+
+
+_ZXING = {}
+
+
+def _zxing_scan(pil_img):
+    """ZXing(Java core) 识别：zbar 读不出的高版本密集码交给它。
+
+    必须在主进程调用（fork 子进程碰 JNI 会崩），worker 里由 _WORKER_MODE 拦住。
+    APK 里通过 gradle 依赖 com.google.zxing:core 提供；缺类时自动降级。
+    """
+    if _ZXING.get('off'):
+        return None
+    try:
+        if not _ZXING:
+            from jnius import autoclass
+            _ZXING.update(
+                reader=autoclass('com.google.zxing.qrcode.QRCodeReader'),
+                src=autoclass('com.google.zxing.PlanarYUVLuminanceSource'),
+                bmp=autoclass('com.google.zxing.BinaryBitmap'),
+                hb=autoclass('com.google.zxing.common.HybridBinarizer'))
+        img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
+        w, h = img.size
+        # 灰度字节即 Y 平面，可直接交给 PlanarYUVLuminanceSource
+        src = _ZXING['src'](img.tobytes(), w, h, 0, 0, w, h, False)
+        bmp = _ZXING['bmp'](_ZXING['hb'](src))
+        text = _ZXING['reader']().decode(bmp).getText()
+        return text or None
+    except Exception as e:
+        msg = str(e)
+        if 'ClassNotFound' in msg or 'NoClassDefFound' in msg:
+            _ZXING['off'] = True
+            print('[warn] ZXing 不可用（APK 缺 core 依赖）:', msg[:100])
+        return None
+
+
+def decode_qr(pil_img, mode='auto'):
+    """识别一帧二维码。
+
+    mode='auto'：zbar 降采样 → zbar 原图 → ZXing 兜底（worker 内跳过 ZXing）
+    mode='zxing'：直接用 ZXing（二遍重扫用，主进程）
+    """
+    if mode != 'zxing':
+        t = _zbar_scan(pil_img, _MAX_SIDE)
+        if t:
+            return t
+        t = _zbar_scan(pil_img, None)      # 密集码缩小时会丢，原图再试一次
+        if t:
+            return t
+    if _WORKER_MODE:
+        return None
+    return _zxing_scan(pil_img)
 
 
 # ==================== 帧源（迭代器） ====================
@@ -999,9 +1052,16 @@ def iter_video_frames(path):
 
 # ==================== 解码驱动（单线程 / 并行） ====================
 
-def decode_frames_sequential(make_iter, rb, progress_cb):
-    """单线程逐帧解码。make_iter 为帧源工厂（调用时才创建帧源）。"""
+def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
+                            bail_after=None):
+    """单线程逐帧解码。make_iter 为帧源工厂（调用时才创建帧源）。
+
+    mode='zxing'   二遍重扫用（v2 密集码 zbar 读不出时）
+    bail_after     前 N 帧一帧都没识别出来就提前放弃本次扫描（省时间，
+                   交给 ZXing 二遍重扫），默认 None=不提前结束
+    """
     frame_iter = make_iter()
+    processed = 0
     try:
         for idx, total, payload in frame_iter:
             if rb.is_done():
@@ -1010,7 +1070,7 @@ def decode_frames_sequential(make_iter, rb, progress_cb):
                 try:
                     img = _payload_to_image(payload)
                     try:
-                        text = decode_qr(img)
+                        text = decode_qr(img, mode)
                     finally:
                         try:
                             img.close()
@@ -1020,8 +1080,11 @@ def decode_frames_sequential(make_iter, rb, progress_cb):
                     text = None
                 if text:
                     rb.feed(text)
+            processed += 1
             if progress_cb:
                 progress_cb(idx, total)
+            if bail_after and processed >= bail_after and rb.frames == 0:
+                break        # 整段一帧都没读出来：别空跑，直接换 ZXing
     finally:
         try:
             frame_iter.close()
@@ -1031,6 +1094,8 @@ def decode_frames_sequential(make_iter, rb, progress_cb):
 
 def _parallel_worker(recv_conn, send_conn):
     """并行解码子进程主体（fork 启动；只碰 PIL/zbar，绝不碰 JNI）。"""
+    global _WORKER_MODE
+    _WORKER_MODE = True
     try:
         while True:
             payload = recv_conn.recv()
@@ -1340,6 +1405,7 @@ class RootWidget(BoxLayout):
         # 解码运行统计（_update 在 worker 线程写，_refresh_stats 在主线程读）
         self._busy = False
         self._prog = (0, 0)          # (已处理帧, 总帧)
+        self._rb = None              # 当前 Rebuilder（读识别帧数用于诊断）
         self._t_start = 0.0
         self._last_beat = 0.0        # 最近一次帧进展时间
         self._max_gap = 0.0          # 相邻帧最大间隔（锁屏被冻结的证据）
@@ -1501,6 +1567,7 @@ class RootWidget(BoxLayout):
         Clock.schedule_once(lambda dt: self._set_status(
             '已读取，开始解码: %s' % os.path.basename(path), CLR_TEXT))
         rb = Rebuilder()
+        self._rb = rb
         ext = os.path.splitext(str(path))[1].lower()
         if ext == '.gif':
             make_iter = lambda: iter_gif_frames(path)
@@ -1530,12 +1597,29 @@ class RootWidget(BoxLayout):
                     Clock.schedule_once(lambda dt: self._set_status(
                         '并行解码不可用，回退单线程…', CLR_SUB))
             if not used_parallel:
-                decode_frames_sequential(make_iter, rb, progress)
+                decode_frames_sequential(make_iter, rb, progress, bail_after=40)
+
+            # 二遍重扫：zbar 对 QR v20+ 密集码几乎读不出（PC 用 zxing 才正常），
+            # 这里改用 ZXing(Java) 在主进程重扫一遍；JNI 只在主进程可用。
+            if not rb.is_done():
+                Clock.schedule_once(lambda dt: self._set_status(
+                    '常规识别不足，改用 ZXing 重扫…', CLR_SUB))
+                rb2 = Rebuilder()
+                self._rb = rb2
+                try:
+                    decode_frames_sequential(make_iter, rb2, progress, mode='zxing')
+                except Exception:
+                    import traceback
+                    traceback.print_exc()
+                if rb2.progress()[0] > rb.progress()[0]:
+                    rb = rb2
+                    self._rb = rb
 
             if not rb.is_done():
                 got, total = rb.progress()
-                Clock.schedule_once(
-                    lambda dt: self._fail('帧未收齐（%s / %s）' % (got, total)))
+                hits = getattr(rb, 'frames', 0)
+                Clock.schedule_once(lambda dt: self._fail(
+                    '帧未收齐（已解 %s / %s，识别 %s 帧）' % (got, total, hits)))
                 return
             data, name = rb.rebuild()
             where = self._save(data, name)
@@ -1547,6 +1631,7 @@ class RootWidget(BoxLayout):
             Clock.schedule_once(lambda dt: self._fail(msg))
         finally:
             self._busy = False
+            self._rb = None
             self._apply_power(False)
 
     def _update(self, i, n):
@@ -1595,6 +1680,8 @@ class RootWidget(BoxLayout):
         else:
             line2 += ' ｜ 系统CPU受限'   # Android 10+ SELinux 屏蔽 /proc/stat
         line2 += ' ｜ 停顿%.1fs' % self._max_gap
+        if self._rb is not None:
+            line2 += ' ｜ 识别%d帧' % getattr(self._rb, 'frames', 0)
         text = '解码中… 帧 %s / %s%s\n%s' % (i, n, rate, line2)
         extra = [x for x in (self._keep_note, self._wl_note) if x]
         if extra:
