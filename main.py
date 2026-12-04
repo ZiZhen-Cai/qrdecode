@@ -35,7 +35,7 @@ except ImportError:
     _m = types.ModuleType('pkg_resources')
 
     class _Dist(object):
-        version = '2.2'
+        version = '2.3'
 
     _m.get_distribution = lambda *a, **k: _Dist()
     sys.modules['pkg_resources'] = _m
@@ -68,6 +68,9 @@ _MAX_WORKERS = 4
 
 # fork 子进程里不能碰 JNI，worker 内只允许 zbar（Python 侧解码器）
 _WORKER_MODE = False
+
+# 视频帧 JPEG 质量：QR v20+ 对压缩失真极敏感（85 会把细模块糊掉）
+_JPEG_Q = 92
 
 
 # ==================== 字体 ====================
@@ -840,14 +843,57 @@ def _zxing_scan(pil_img):
             _ZXING['off'] = True
             print('[warn] ZXing 不可用（APK 缺 core 依赖）:', str(e)[:120])
             return None
+        # TRY_HARDER + ALSO_INVERTED：密集码/轻微反色时命中率明显更高
+        _ZXING['hints'] = _zxing_build_hints()
+    return _zxing_try(pil_img, 1.0)
+
+
+def _zxing_build_hints():
+    """构造 DecodeHintType 映射；任何一步失败就退回无 hints 模式。"""
+    try:
+        from jnius import autoclass
+        EnumMap = autoclass('java.util.EnumMap')
+        Class = autoclass('java.lang.Class')
+        DHT = autoclass('com.google.zxing.DecodeHintType')
+        hints = EnumMap(Class.forName('com.google.zxing.DecodeHintType'))
+        hints.put(DHT.TRY_HARDER, True)
+        try:
+            hints.put(DHT.ALSO_INVERTED, True)
+        except Exception:
+            pass
+        return hints
+    except Exception as e:
+        print('[warn] ZXing hints 不可用:', str(e)[:100])
+        return None
+
+
+def _zxing_crop_try(pil_img, ratio=0.7, scale=2.0):
+    """裁中心区域后放大识别：应对「二维码只占画面一小块」的录屏。"""
     try:
         img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
         w, h = img.size
-        # 灰度字节即 Y 平面，可直接交给 PlanarYUVLuminanceSource
+        cw, ch = int(w * ratio), int(h * ratio)
+        box = ((w - cw) // 2, (h - ch) // 2,
+               (w - cw) // 2 + cw, (h - ch) // 2 + ch)
+        return _zxing_try(img.crop(box), scale)
+    except Exception:
+        return None
+
+
+def _zxing_try(pil_img, scale):
+    """按指定缩放识别一次；scale>1 时先放大（小模块更易被检测到）。"""
+    img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
+    if scale != 1.0:
+        img = img.resize((int(img.width * scale), int(img.height * scale)),
+                         Image.LANCZOS)
+    w, h = img.size
+    try:
         src = _ZXING['src'](img.tobytes(), w, h, 0, 0, w, h, False)
         bmp = _ZXING['bmp'](_ZXING['hb'](src))
-        text = _ZXING['reader']().decode(bmp).getText()
-        return text or None
+        reader = _ZXING['reader']()
+        hints = _ZXING.get('hints')
+        res = reader.decode(bmp, hints) if hints is not None else reader.decode(bmp)
+        return res.getText() or None
     except Exception:
         return None
 
@@ -867,7 +913,17 @@ def decode_qr(pil_img, mode='auto'):
             return t
     if _WORKER_MODE:
         return None
-    return _zxing_scan(pil_img)
+    t = _zxing_scan(pil_img)
+    if t:
+        return t
+    if _ZXING.get('off'):
+        return None
+    # 原尺寸读不出（模块只有 2~3px）时放大再试一次
+    t = _zxing_try(pil_img, 1.5)
+    if t:
+        return t
+    # 二维码只占画面一部分时（录屏常见）：裁中心 70% 再放大 2 倍
+    return _zxing_crop_try(pil_img)
 
 
 # ==================== 帧源（迭代器） ====================
@@ -962,7 +1018,7 @@ def _bitmap_to_payload(bmp, path, state):
     if state.get('mem_ok', True):
         try:
             baos = cls['BS']()
-            bmp.compress(cls['CompressFormat'].JPEG, 85, baos)
+            bmp.compress(cls['CompressFormat'].JPEG, _JPEG_Q, baos)
             data = baos.toByteArray()
             if not isinstance(data, (bytes, bytearray)) or not data:
                 raise TypeError('byte[] 无法转为 Python bytes')
@@ -978,7 +1034,7 @@ def _bitmap_to_payload(bmp, path, state):
             state['tmp'] = '%s_frame_%d.jpg' % (path, threading.get_ident())
         fos = cls['FOS'](state['tmp'])
         try:
-            bmp.compress(cls['CompressFormat'].JPEG, 85, fos)
+            bmp.compress(cls['CompressFormat'].JPEG, _JPEG_Q, fos)
         finally:
             try:
                 fos.close()
@@ -1055,7 +1111,7 @@ def iter_video_frames(path):
 # ==================== 解码驱动（单线程 / 并行） ====================
 
 def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
-                            bail_after=None):
+                            bail_after=None, frame_step=1):
     """单线程逐帧解码。make_iter 为帧源工厂（调用时才创建帧源）。
 
     mode='zxing'   二遍重扫用（v2 密集码 zbar 读不出时）
@@ -1068,6 +1124,12 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
         for idx, total, payload in frame_iter:
             if rb.is_done():
                 break
+            # frame_step>1：视频里同一张二维码会连续出现多帧，隔帧扫不丢信息
+            if frame_step > 1 and (processed % frame_step) != 0:
+                processed += 1
+                if progress_cb:
+                    progress_cb(idx, total)
+                continue
             if payload is not None:
                 try:
                     img = _payload_to_image(payload)
@@ -1207,7 +1269,7 @@ class _ParallelDecoder(object):
                 pass
 
 
-def decode_frames_parallel(make_iter, rb, progress_cb):
+def decode_frames_parallel(make_iter, rb, progress_cb, bail_after=40):
     """并行解码：主进程取帧，多个 fork 子进程并行识别。
 
     帧之间互相独立（协议按序号重组），乱序返回不影响正确性。
@@ -1250,6 +1312,10 @@ def decode_frames_parallel(make_iter, rb, progress_cb):
                 if progress_cb and total:
                     progress_cb(results, total)
                 if rb.is_done():
+                    done = True
+                    break
+                # 整段一帧都没识别出来（典型：v2 密集码 + zbar）：别空跑完全片
+                if bail_after and results >= bail_after and rb.frames == 0:
                     done = True
                     break
     finally:
@@ -1408,6 +1474,7 @@ class RootWidget(BoxLayout):
         self._busy = False
         self._prog = (0, 0)          # (已处理帧, 总帧)
         self._rb = None              # 当前 Rebuilder（读识别帧数用于诊断）
+        self._phase = ''             # 当前扫描阶段（第二遍重扫时显示，避免"卡住"错觉）
         self._t_start = 0.0
         self._last_beat = 0.0        # 最近一次帧进展时间
         self._max_gap = 0.0          # 相邻帧最大间隔（锁屏被冻结的证据）
@@ -1580,6 +1647,7 @@ class RootWidget(BoxLayout):
         now = time.monotonic()
         self._busy = True
         self._prog = (0, 0)
+        self._phase = ''
         self._t_start = now
         self._last_beat = now
         self._max_gap = 0.0
@@ -1608,8 +1676,12 @@ class RootWidget(BoxLayout):
                     '常规识别不足，改用 ZXing 重扫…', CLR_SUB))
                 rb2 = Rebuilder()
                 self._rb = rb2
+                self._set_phase('ZXing 重扫')
                 try:
-                    decode_frames_sequential(make_iter, rb2, progress, mode='zxing')
+                    # 视频里同一张二维码会连续出现多帧，隔帧扫即可（快一倍）
+                    step = 1 if ext == '.gif' else 2
+                    decode_frames_sequential(make_iter, rb2, progress,
+                                             mode='zxing', frame_step=step)
                 except Exception:
                     import traceback
                     traceback.print_exc()
@@ -1635,6 +1707,11 @@ class RootWidget(BoxLayout):
             self._busy = False
             self._rb = None
             self._apply_power(False)
+
+    def _set_phase(self, name):
+        """切换扫描阶段：重置进度基数，界面会显示阶段名。"""
+        self._phase = name
+        self._prog = (0, 0)
 
     def _update(self, i, n):
         """worker 线程每条帧进展回调：只写共享数据，界面由 _refresh_stats 定时刷新。"""
@@ -1684,7 +1761,8 @@ class RootWidget(BoxLayout):
         line2 += ' ｜ 停顿%.1fs' % self._max_gap
         if self._rb is not None:
             line2 += ' ｜ 识别%d帧' % getattr(self._rb, 'frames', 0)
-        text = '解码中… 帧 %s / %s%s\n%s' % (i, n, rate, line2)
+        phase = ('（%s）' % self._phase) if self._phase else ''
+        text = '解码中%s… 帧 %s / %s%s\n%s' % (phase, i, n, rate, line2)
         extra = [x for x in (self._keep_note, self._wl_note) if x]
         if extra:
             text += '\n' + ' ｜ '.join(extra)
