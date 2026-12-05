@@ -35,7 +35,7 @@ except ImportError:
     _m = types.ModuleType('pkg_resources')
 
     class _Dist(object):
-        version = '2.3'
+        version = '2.4'
 
     _m.get_distribution = lambda *a, **k: _Dist()
     sys.modules['pkg_resources'] = _m
@@ -841,7 +841,8 @@ def _zxing_scan(pil_img):
                 hb=autoclass('com.google.zxing.common.HybridBinarizer'))
         except Exception as e:
             _ZXING['off'] = True
-            print('[warn] ZXing 不可用（APK 缺 core 依赖）:', str(e)[:120])
+            _ZXING['load_err'] = '%s: %s' % (type(e).__name__, str(e)[:100])
+            print('[warn] ZXing 不可用:', _ZXING['load_err'])
             return None
         # TRY_HARDER + ALSO_INVERTED：密集码/轻微反色时命中率明显更高
         _ZXING['hints'] = _zxing_build_hints()
@@ -863,7 +864,8 @@ def _zxing_build_hints():
             pass
         return hints
     except Exception as e:
-        print('[warn] ZXing hints 不可用:', str(e)[:100])
+        _ZXING['hints_err'] = '%s: %s' % (type(e).__name__, str(e)[:100])
+        print('[warn] ZXing hints 不可用:', _ZXING['hints_err'])
         return None
 
 
@@ -880,6 +882,92 @@ def _zxing_crop_try(pil_img, ratio=0.7, scale=2.0):
         return None
 
 
+def _zx_note(e):
+    """记录一次 ZXing 异常：区分「没找到码」与「真的出错」（后者才要修）。"""
+    try:
+        name = type(e).__name__
+        msg = str(e)
+    except Exception:
+        name, msg = 'Exception', '?'
+    blob = '%s %s' % (name, msg)
+    if 'NotFound' in blob:
+        _ZXING['nf'] = _ZXING.get('nf', 0) + 1
+    else:
+        _ZXING['other'] = _ZXING.get('other', 0) + 1
+        errs = _ZXING.setdefault('errs', [])
+        if len(errs) < 5:
+            errs.append(blob[:160])
+            print('[zxing-err]', blob[:160])
+
+
+def _zxing_status():
+    """给界面看的一句话诊断。"""
+    if _ZXING.get('off'):
+        return 'ZXing不可用(%s)' % str(_ZXING.get('load_err', ''))[:40]
+    if not _ZXING:
+        return 'ZXing未加载'
+    errs = _ZXING.get('errs')
+    tail = ''
+    if _ZXING.get('use_file'):
+        tail = '｜文件传参' + ('失败' if _ZXING.get('file_off') else '')
+    if errs:
+        return 'ZXing异常(%s)%s' % (errs[0][:40], tail)
+    return 'ZXing正常(未识别%d帧)%s' % (_ZXING.get('nf', 0), tail)
+
+
+def _debug_log(lines):
+    """写诊断日志到 App 外部私有目录，方便出问题时取回。"""
+    try:
+        from jnius import autoclass
+        PA = autoclass('org.kivy.android.PythonActivity')
+        d = PA.mActivity.getExternalFilesDir(None)
+        path = os.path.join(str(d.getAbsolutePath()), 'qrdecode_debug.log')
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+        return path
+    except Exception:
+        return None
+
+
+def _zxing_source(data, w, h):
+    """构造 PlanarYUVLuminanceSource。
+
+    优先把 Python bytes 直接传给 Java；若 pyjnius 的数组转换在本机出问题，
+    改为「写临时文件 → Java 自己 readAllBytes()」，完全绕开 Python→Java 数组拷贝。
+    """
+    cls = _ZXING['src']
+    if not _ZXING.get('use_file'):
+        try:
+            return cls(data, w, h, 0, 0, w, h, False)
+        except Exception as e:
+            _zx_note(e)
+            _ZXING['use_file'] = True
+            print('[zxing] 直接传 bytes 失败，改用文件方式:', str(e)[:80])
+    if _ZXING.get('file_off'):
+        return None
+    try:
+        from jnius import autoclass
+        if not _ZXING.get('fis'):
+            PA = autoclass('org.kivy.android.PythonActivity')
+            d = PA.mActivity.getCacheDir()
+            _ZXING['tmp'] = os.path.join(str(d.getAbsolutePath()),
+                                         '_zxing_frame.bin')
+            _ZXING['fis'] = autoclass('java.io.FileInputStream')
+        with open(_ZXING['tmp'], 'wb') as f:
+            f.write(data)
+        fis = _ZXING['fis'](_ZXING['tmp'])
+        try:
+            arr = fis.readAllBytes()
+        finally:
+            fis.close()
+        return cls(arr, w, h, 0, 0, w, h, False)
+    except Exception as e:
+        _ZXING['file_off'] = True
+        _zx_note(e)
+        print('[zxing] 文件方式也不可用:', str(e)[:80])
+        return None
+
+
 def _zxing_try(pil_img, scale):
     """按指定缩放识别一次；scale>1 时先放大（小模块更易被检测到）。"""
     img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
@@ -887,14 +975,18 @@ def _zxing_try(pil_img, scale):
         img = img.resize((int(img.width * scale), int(img.height * scale)),
                          Image.LANCZOS)
     w, h = img.size
+    src = _zxing_source(img.tobytes(), w, h)
+    if src is None:
+        return None
     try:
-        src = _ZXING['src'](img.tobytes(), w, h, 0, 0, w, h, False)
         bmp = _ZXING['bmp'](_ZXING['hb'](src))
         reader = _ZXING['reader']()
         hints = _ZXING.get('hints')
         res = reader.decode(bmp, hints) if hints is not None else reader.decode(bmp)
+        _ZXING['ok'] = _ZXING.get('ok', 0) + 1
         return res.getText() or None
-    except Exception:
+    except Exception as e:
+        _zx_note(e)
         return None
 
 
@@ -1414,7 +1506,7 @@ class RootWidget(BoxLayout):
         self.btn_pick.bind(on_press=self.pick_file)
         self.add_widget(self.btn_pick)
 
-        status_card = Card(orientation='vertical', size_hint_y=None, height=dp(160),
+        status_card = Card(orientation='vertical', size_hint_y=None, height=dp(230),
                            padding=dp(14), spacing=dp(10))
         self.status = Label(text='等待选择文件…', color=CLR_TEXT,
                             font_size=dp(14), halign='left', valign='top')
@@ -1692,11 +1784,15 @@ class RootWidget(BoxLayout):
             if not rb.is_done():
                 got, total = rb.progress()
                 hits = getattr(rb, 'frames', 0)
+                log = self._dump_debug('解码失败', rb, path)
+                tip = _zxing_status() + (('\n诊断日志: ' + log) if log else '')
                 Clock.schedule_once(lambda dt: self._fail(
-                    '帧未收齐（已解 %s / %s，识别 %s 帧）' % (got, total, hits)))
+                    '帧未收齐（已解 %s / %s，识别 %s 帧）\n%s'
+                    % (got, total, hits, tip)))
                 return
             data, name = rb.rebuild()
             where = self._save(data, name)
+            self._dump_debug('解码成功', rb, path)
             Clock.schedule_once(lambda dt: self._done(where, name))
         except Exception as e:
             import traceback
@@ -1707,6 +1803,22 @@ class RootWidget(BoxLayout):
             self._busy = False
             self._rb = None
             self._apply_power(False)
+
+    def _dump_debug(self, tag, rb, path):
+        """把本次解码的关键诊断写进 App 外部私有目录的日志文件。"""
+        lines = ['=== %s %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), tag),
+                 '源文件: %s' % path,
+                 'v2=%s 进度=%s 识别帧=%s' % (getattr(rb, 'v2', None),
+                                          rb.progress(), getattr(rb, 'frames', 0)),
+                 'ZXing: off=%s load_err=%s hints_err=%s use_file=%s file_off=%s '
+                 'ok=%s 未找到=%s 其他异常=%s' % (
+                     _ZXING.get('off'), _ZXING.get('load_err'),
+                     _ZXING.get('hints_err'), _ZXING.get('use_file'),
+                     _ZXING.get('file_off'), _ZXING.get('ok'),
+                     _ZXING.get('nf'), _ZXING.get('other'))]
+        for e in (_ZXING.get('errs') or []):
+            lines.append('  异常: ' + e)
+        return _debug_log(lines)
 
     def _set_phase(self, name):
         """切换扫描阶段：重置进度基数，界面会显示阶段名。"""
@@ -1748,22 +1860,20 @@ class RootWidget(BoxLayout):
             el = time.monotonic() - self._t_start
             if el > 0.5:
                 rate = '（%.1f 帧/秒）' % (i / el)
-        line2 = '应用CPU %.0f%%（%.1f/%d核）' % (
+        line2 = 'CPU %.0f%%（%.1f/%d核）' % (
             self._cpu.cur * 100.0 / cores, self._cpu.cur, cores)
         if self._cpu.sys_pct is not None:
-            line2 += ' ｜ 系统CPU %.0f%%' % self._cpu.sys_pct
-        elif self._cpu.sys_ok:
-            line2 += ' ｜ 系统CPU …'      # /proc/stat 可读，首次差分未就绪
+            line2 += ' ｜ 系统%.0f%%' % self._cpu.sys_pct
         elif self._cpu.sys_load is not None:
-            line2 += ' ｜ 系统负载 %.1f' % self._cpu.sys_load
-        else:
-            line2 += ' ｜ 系统CPU受限'   # Android 10+ SELinux 屏蔽 /proc/stat
+            line2 += ' ｜ 负载%.1f' % self._cpu.sys_load
         line2 += ' ｜ 停顿%.1fs' % self._max_gap
         if self._rb is not None:
             line2 += ' ｜ 识别%d帧' % getattr(self._rb, 'frames', 0)
         phase = ('（%s）' % self._phase) if self._phase else ''
         text = '解码中%s… 帧 %s / %s%s\n%s' % (phase, i, n, rate, line2)
         extra = [x for x in (self._keep_note, self._wl_note) if x]
+        if self._phase:                     # 二遍重扫时把 ZXing 诊断也带上
+            extra.append(_zxing_status())
         if extra:
             text += '\n' + ' ｜ '.join(extra)
         self._set_status(text, CLR_TEXT)
