@@ -830,51 +830,57 @@ def _app_class_loader():
     return PA.mActivity.getClassLoader()
 
 
-def _load_class(name):
-    """按三条路拿 Java 类，返回 (class_or_cls, via)。
+_BRIDGE_CLS = 'org.getfile.QrBridge'
 
-    真机实测：autoclass('org.getfile.QrBridge') / ('com.google.zxing...') 都抛
-    ClassNotFoundException —— pyjnius 的 FindClass 用线程默认加载器，看不到 app dex 类。
-    已验证 Class.forName(name, true, loader) 在 pyjnius 上解析不到（No static methods called），
-    所以改用 ClassLoader.loadClass(name)（实例方法，走 app 自己的 PathClassLoader）。
-    """
+
+def _bridge_via_autoclass():
+    """直接 autoclass 构造。注意：pyjnius 可能"延迟"到调用时才真正加载类，
+    所以必须在这里就构造一次，让 ClassNotFound 当场暴露。"""
     from jnius import autoclass
-    try:
-        return autoclass(name), 'autoclass'
-    except Exception as e1:
-        _ZXING['autoclass_err'] = '%s: %s' % (type(e1).__name__, str(e1)[:100])
-    try:
-        loader = _app_class_loader()
-        return loader.loadClass(name), 'loadClass'
-    except Exception as e2:
-        _ZXING['loadclass_err'] = '%s: %s' % (type(e2).__name__, str(e2)[:100])
-    try:
-        return autoclass('java.lang.Class').forName(name), 'forName1'
-    except Exception as e3:
-        _ZXING['forname_err'] = '%s: %s' % (type(e3).__name__, str(e3)[:100])
-    raise RuntimeError('无法加载类 %s：%s' % (name, _ZXING.get('loadclass_err')))
+    return autoclass(_BRIDGE_CLS)()
+
+
+def _bridge_via_loadclass():
+    """用 app 自己的 PathClassLoader 加载（能看到 app dex 里的类）。"""
+    from jnius import autoclass
+    PA = autoclass('org.kivy.android.PythonActivity')
+    loader = PA.mActivity.getClassLoader()
+    return loader.loadClass(_BRIDGE_CLS).newInstance()
 
 
 def _qr_bridge():
-    """懒加载 Java 桥 QrBridge（APK 内 qrbridge.jar，见 qrbridge/QrBridge.java）。"""
+    """懒加载 Java 桥 QrBridge，按两种加载方式依次尝试。"""
     if _BRIDGE.get('off'):
         return None
     if _BRIDGE.get('obj') is not None:
         return _BRIDGE['obj']
+    for via, fn in (('autoclass', _bridge_via_autoclass),
+                    ('loadClass', _bridge_via_loadclass)):
+        try:
+            obj = fn()
+            # 构造成功后再调一次桥的方法，确认真能用
+            obj.getLastError()
+            _BRIDGE['obj'] = obj
+            _BRIDGE['via'] = via
+            print('[qrbridge] ready via', via)
+            return obj
+        except Exception as e:
+            msg = '%s: %s' % (type(e).__name__, str(e))
+            _BRIDGE.setdefault('errs', {})[via] = msg[:400]
+            print('[qrbridge]', via, 'failed:', msg[:160])
+    _BRIDGE['off'] = True
+    errs = _BRIDGE.get('errs') or {}
+    _ZXING['load_err'] = errs.get('loadClass') or errs.get('autoclass') or 'unknown'
+    # 探针：用同一个 loader 加载 p4a 自己的类。能加载 → 是 jar 没进 APK；
+    # 不能加载 → 是这个 loader 本身看不到 app dex。
     try:
-        cls, via = _load_class('org.getfile.QrBridge')
-        if via == 'autoclass':
-            _BRIDGE['obj'] = cls()
-        else:
-            _BRIDGE['obj'] = cls.newInstance()   # cls 是 java.lang.Class 实例
-        _BRIDGE['via'] = via
-        print('[qrbridge] ready via', via)
-        return _BRIDGE['obj']
+        from jnius import autoclass
+        PA = autoclass('org.kivy.android.PythonActivity')
+        PA.mActivity.getClassLoader().loadClass('org.kivy.android.PythonActivity')
+        _BRIDGE['probe'] = 'ok(p4a 类可加载 → 桥类漏打包)'
     except Exception as e:
-        _BRIDGE['off'] = True
-        _ZXING['load_err'] = '%s: %s' % (type(e).__name__, str(e)[:120])
-        print('[qrbridge] load failed:', _ZXING['load_err'])
-        return None
+        _BRIDGE['probe'] = 'fail: %s: %s' % (type(e).__name__, str(e)[:120])
+    return None
 
 
 def _zx_note(e, kind='other'):
@@ -895,7 +901,7 @@ def _zx_note(e, kind='other'):
 
 def _zxing_status():
     if _BRIDGE.get('off'):
-        return 'ZXing不可用(%s)' % str(_ZXING.get('load_err', ''))[:40]
+        return 'ZXing不可用(%s)' % str(_ZXING.get('load_err', ''))[:60]
     if not _BRIDGE.get('obj'):
         return 'ZXing未加载'
     errs = _ZXING.get('errs')
@@ -1810,13 +1816,14 @@ class RootWidget(BoxLayout):
                  '源文件: %s' % path,
                  'v2=%s 进度=%s 识别帧=%s' % (getattr(rb, 'v2', None),
                                           rb.progress(), getattr(rb, 'frames', 0)),
-                 'ZXing: off=%s load_err=%s via=%s autoclass_err=%s loadclass_err=%s '
-                 'forname_err=%s ok=%s 未找到=%s 其他异常=%s' % (
-                     _BRIDGE.get('off'), _ZXING.get('load_err'),
-                     _BRIDGE.get('via'), _ZXING.get('autoclass_err'),
-                     _ZXING.get('loadclass_err'), _ZXING.get('forname_err'),
+                 'ZXing: off=%s via=%s ok=%s 未找到=%s 其他异常=%s' % (
+                     _BRIDGE.get('off'), _BRIDGE.get('via'),
                      _ZXING.get('ok'), _ZXING.get('nf'),
                      _ZXING.get('other'))]
+        for k, v in (_BRIDGE.get('errs') or {}).items():
+            lines.append('  加载失败[%s]: %s' % (k, v))
+        if _BRIDGE.get('probe'):
+            lines.append('  loader探针: %s' % _BRIDGE['probe'])
         for e in (_ZXING.get('errs') or []):
             lines.append('  异常: ' + e)
         return _debug_log(lines)
