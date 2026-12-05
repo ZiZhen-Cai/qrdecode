@@ -54,6 +54,30 @@ jobs:
           tar czf "$D/freetype-2.14.1.tar.gz" freetype-2.14.1
           touch "$D/.mark-freetype-2.14.1.tar.gz"
 
+      - name: Patch buildozer (skip pre-release build-tools like 38.0.0rc1)
+        run: |
+          python - <<'PY'
+          import pathlib
+          import buildozer
+
+          p = pathlib.Path(buildozer.__file__).parent / "targets" / "android.py"
+          s = p.read_text()
+          anchor = "available_v_build_tools = self._android_list_build_tools_versions()"
+          marker = "skip pre-release build-tools"
+          filt = "\n".join([
+              anchor,
+              "        # " + marker + " (Google publishes rc/beta that sdkmanager cannot install)",
+              "        available_v_build_tools = [v for v in available_v_build_tools",
+              "                                   if not any(k in str(v).lower()",
+              "                                          for k in ('rc', 'beta', 'alpha'))]",
+          ])
+          if anchor in s and marker not in s:
+              p.write_text(s.replace(anchor, filt, 1))
+              print("patched buildozer:", p)
+          else:
+              print("buildozer patch skipped")
+          PY
+
       - name: Build APK
         run: |
           export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
