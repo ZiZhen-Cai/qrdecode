@@ -831,18 +831,28 @@ def _app_class_loader():
 
 
 def _load_class(name):
-    """先试 autoclass；失败再走 app ClassLoader 的 Class.forName。
+    """按三条路拿 Java 类，返回 (class_or_cls, via)。
 
-    真机上 autoclass('com.google.zxing...') 会 ClassNotFoundException：
-    pyjnius 的 FindClass 用线程默认加载器，看不到 app 自己 dex 里的类。
+    真机实测：autoclass('org.getfile.QrBridge') / ('com.google.zxing...') 都抛
+    ClassNotFoundException —— pyjnius 的 FindClass 用线程默认加载器，看不到 app dex 类。
+    已验证 Class.forName(name, true, loader) 在 pyjnius 上解析不到（No static methods called），
+    所以改用 ClassLoader.loadClass(name)（实例方法，走 app 自己的 PathClassLoader）。
     """
     from jnius import autoclass
     try:
         return autoclass(name), 'autoclass'
     except Exception as e1:
         _ZXING['autoclass_err'] = '%s: %s' % (type(e1).__name__, str(e1)[:100])
-    Class = autoclass('java.lang.Class')
-    return Class.forName(name, True, _app_class_loader()), 'forName'
+    try:
+        loader = _app_class_loader()
+        return loader.loadClass(name), 'loadClass'
+    except Exception as e2:
+        _ZXING['loadclass_err'] = '%s: %s' % (type(e2).__name__, str(e2)[:100])
+    try:
+        return autoclass('java.lang.Class').forName(name), 'forName1'
+    except Exception as e3:
+        _ZXING['forname_err'] = '%s: %s' % (type(e3).__name__, str(e3)[:100])
+    raise RuntimeError('无法加载类 %s：%s' % (name, _ZXING.get('loadclass_err')))
 
 
 def _qr_bridge():
@@ -853,7 +863,10 @@ def _qr_bridge():
         return _BRIDGE['obj']
     try:
         cls, via = _load_class('org.getfile.QrBridge')
-        _BRIDGE['obj'] = cls.newInstance()
+        if via == 'autoclass':
+            _BRIDGE['obj'] = cls()
+        else:
+            _BRIDGE['obj'] = cls.newInstance()   # cls 是 java.lang.Class 实例
         _BRIDGE['via'] = via
         print('[qrbridge] ready via', via)
         return _BRIDGE['obj']
@@ -1797,10 +1810,11 @@ class RootWidget(BoxLayout):
                  '源文件: %s' % path,
                  'v2=%s 进度=%s 识别帧=%s' % (getattr(rb, 'v2', None),
                                           rb.progress(), getattr(rb, 'frames', 0)),
-                 'ZXing: off=%s load_err=%s autoclass_err=%s via=%s '
-                 'ok=%s 未找到=%s 其他异常=%s' % (
+                 'ZXing: off=%s load_err=%s via=%s autoclass_err=%s loadclass_err=%s '
+                 'forname_err=%s ok=%s 未找到=%s 其他异常=%s' % (
                      _BRIDGE.get('off'), _ZXING.get('load_err'),
-                     _ZXING.get('autoclass_err'), _BRIDGE.get('via'),
+                     _BRIDGE.get('via'), _ZXING.get('autoclass_err'),
+                     _ZXING.get('loadclass_err'), _ZXING.get('forname_err'),
                      _ZXING.get('ok'), _ZXING.get('nf'),
                      _ZXING.get('other'))]
         for e in (_ZXING.get('errs') or []):
