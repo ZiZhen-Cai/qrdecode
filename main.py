@@ -820,97 +820,73 @@ def _zbar_scan(pil_img, max_side=None):
     return codes[0].decode('utf-8', errors='ignore') if codes else None
 
 
-_ZXING = {}
+_ZXING = {}      # 统计/诊断
+_BRIDGE = {}     # QrBridge 实例缓存
 
 
-def _zxing_scan(pil_img):
-    """ZXing(Java core) 识别：zbar 读不出的高版本密集码交给它。
+def _app_class_loader():
+    from jnius import autoclass
+    PA = autoclass('org.kivy.android.PythonActivity')
+    return PA.mActivity.getClassLoader()
 
-    必须在主进程调用（fork 子进程碰 JNI 会崩），worker 里由 _WORKER_MODE 拦住。
-    APK 里通过 gradle 依赖 com.google.zxing:core 提供；缺类时自动降级。
+
+def _load_class(name):
+    """先试 autoclass；失败再走 app ClassLoader 的 Class.forName。
+
+    真机上 autoclass('com.google.zxing...') 会 ClassNotFoundException：
+    pyjnius 的 FindClass 用线程默认加载器，看不到 app 自己 dex 里的类。
     """
-    if _ZXING.get('off'):
-        return None
-    if not _ZXING:
-        # 类加载单独处理：缺依赖时一次性标记关闭，别每帧都抛异常
-        try:
-            from jnius import autoclass
-            _ZXING.update(
-                reader=autoclass('com.google.zxing.qrcode.QRCodeReader'),
-                src=autoclass('com.google.zxing.PlanarYUVLuminanceSource'),
-                bmp=autoclass('com.google.zxing.BinaryBitmap'),
-                hb=autoclass('com.google.zxing.common.HybridBinarizer'))
-        except Exception as e:
-            _ZXING['off'] = True
-            _ZXING['load_err'] = '%s: %s' % (type(e).__name__, str(e)[:100])
-            print('[warn] ZXing 不可用:', _ZXING['load_err'])
-            return None
-        # TRY_HARDER + ALSO_INVERTED：密集码/轻微反色时命中率明显更高
-        _ZXING['hints'] = _zxing_build_hints()
-    return _zxing_try(pil_img, 1.0)
-
-
-def _zxing_build_hints():
-    """构造 DecodeHintType 映射；任何一步失败就退回无 hints 模式。"""
+    from jnius import autoclass
     try:
-        from jnius import autoclass
-        EnumMap = autoclass('java.util.EnumMap')
-        Class = autoclass('java.lang.Class')
-        DHT = autoclass('com.google.zxing.DecodeHintType')
-        hints = EnumMap(Class.forName('com.google.zxing.DecodeHintType'))
-        hints.put(DHT.TRY_HARDER, True)
-        try:
-            hints.put(DHT.ALSO_INVERTED, True)
-        except Exception:
-            pass
-        return hints
+        return autoclass(name), 'autoclass'
+    except Exception as e1:
+        _ZXING['autoclass_err'] = '%s: %s' % (type(e1).__name__, str(e1)[:100])
+    Class = autoclass('java.lang.Class')
+    return Class.forName(name, True, _app_class_loader()), 'forName'
+
+
+def _qr_bridge():
+    """懒加载 Java 桥 QrBridge（APK 内 qrbridge.jar，见 qrbridge/QrBridge.java）。"""
+    if _BRIDGE.get('off'):
+        return None
+    if _BRIDGE.get('obj') is not None:
+        return _BRIDGE['obj']
+    try:
+        cls, via = _load_class('org.getfile.QrBridge')
+        _BRIDGE['obj'] = cls.newInstance()
+        _BRIDGE['via'] = via
+        print('[qrbridge] ready via', via)
+        return _BRIDGE['obj']
     except Exception as e:
-        _ZXING['hints_err'] = '%s: %s' % (type(e).__name__, str(e)[:100])
-        print('[warn] ZXing hints 不可用:', _ZXING['hints_err'])
+        _BRIDGE['off'] = True
+        _ZXING['load_err'] = '%s: %s' % (type(e).__name__, str(e)[:120])
+        print('[qrbridge] load failed:', _ZXING['load_err'])
         return None
 
 
-def _zxing_crop_try(pil_img, ratio=0.7, scale=2.0):
-    """裁中心区域后放大识别：应对「二维码只占画面一小块」的录屏。"""
+def _zx_note(e, kind='other'):
+    """记录异常：kind='nf' 表示「没找到码」，其它算真异常。"""
     try:
-        img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
-        w, h = img.size
-        cw, ch = int(w * ratio), int(h * ratio)
-        box = ((w - cw) // 2, (h - ch) // 2,
-               (w - cw) // 2 + cw, (h - ch) // 2 + ch)
-        return _zxing_try(img.crop(box), scale)
+        blob = ('%s: %s' % (type(e).__name__, str(e)))[:160]
     except Exception:
-        return None
-
-
-def _zx_note(e):
-    """记录一次 ZXing 异常：区分「没找到码」与「真的出错」（后者才要修）。"""
-    try:
-        name = type(e).__name__
-        msg = str(e)
-    except Exception:
-        name, msg = 'Exception', '?'
-    blob = '%s %s' % (name, msg)
-    if 'NotFound' in blob:
+        blob = 'Exception'
+    if kind == 'nf':
         _ZXING['nf'] = _ZXING.get('nf', 0) + 1
-    else:
-        _ZXING['other'] = _ZXING.get('other', 0) + 1
-        errs = _ZXING.setdefault('errs', [])
-        if len(errs) < 5:
-            errs.append(blob[:160])
-            print('[zxing-err]', blob[:160])
+        return
+    _ZXING['other'] = _ZXING.get('other', 0) + 1
+    errs = _ZXING.setdefault('errs', [])
+    if len(errs) < 5:
+        errs.append(blob)
+        print('[zxing-err]', blob)
 
 
 def _zxing_status():
-    """给界面看的一句话诊断。"""
-    if _ZXING.get('off'):
+    if _BRIDGE.get('off'):
         return 'ZXing不可用(%s)' % str(_ZXING.get('load_err', ''))[:40]
-    if not _ZXING:
+    if not _BRIDGE.get('obj'):
         return 'ZXing未加载'
     errs = _ZXING.get('errs')
-    tail = ''
-    if _ZXING.get('use_file'):
-        tail = '｜文件传参' + ('失败' if _ZXING.get('file_off') else '')
+    tail = '｜' + str(_BRIDGE.get('via', ''))
     if errs:
         return 'ZXing异常(%s)%s' % (errs[0][:40], tail)
     return 'ZXing正常(未识别%d帧)%s' % (_ZXING.get('nf', 0), tail)
@@ -930,64 +906,74 @@ def _debug_log(lines):
         return None
 
 
-def _zxing_source(data, w, h):
-    """构造 PlanarYUVLuminanceSource。
-
-    优先把 Python bytes 直接传给 Java；若 pyjnius 的数组转换在本机出问题，
-    改为「写临时文件 → Java 自己 readAllBytes()」，完全绕开 Python→Java 数组拷贝。
-    """
-    cls = _ZXING['src']
-    if not _ZXING.get('use_file'):
-        try:
-            return cls(data, w, h, 0, 0, w, h, False)
-        except Exception as e:
-            _zx_note(e)
-            _ZXING['use_file'] = True
-            print('[zxing] 直接传 bytes 失败，改用文件方式:', str(e)[:80])
-    if _ZXING.get('file_off'):
-        return None
+def _note_bridge_error(bridge):
+    """把 Java 桥的 lastError 归类：notfound 记 nf，其它算真异常。"""
     try:
-        from jnius import autoclass
-        if not _ZXING.get('fis'):
-            PA = autoclass('org.kivy.android.PythonActivity')
-            d = PA.mActivity.getCacheDir()
-            _ZXING['tmp'] = os.path.join(str(d.getAbsolutePath()),
-                                         '_zxing_frame.bin')
-            _ZXING['fis'] = autoclass('java.io.FileInputStream')
-        with open(_ZXING['tmp'], 'wb') as f:
-            f.write(data)
-        fis = _ZXING['fis'](_ZXING['tmp'])
-        try:
-            arr = fis.readAllBytes()
-        finally:
-            fis.close()
-        return cls(arr, w, h, 0, 0, w, h, False)
-    except Exception as e:
-        _ZXING['file_off'] = True
-        _zx_note(e)
-        print('[zxing] 文件方式也不可用:', str(e)[:80])
-        return None
+        err = str(bridge.getLastError() or '')
+    except Exception:
+        err = ''
+    if not err or err == 'notfound':
+        _zx_note(None, 'nf')
+    else:
+        _zx_note(RuntimeError(err))
 
 
 def _zxing_try(pil_img, scale):
     """按指定缩放识别一次；scale>1 时先放大（小模块更易被检测到）。"""
+    bridge = _qr_bridge()
+    if bridge is None:
+        return None
     img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
     if scale != 1.0:
         img = img.resize((int(img.width * scale), int(img.height * scale)),
                          Image.LANCZOS)
     w, h = img.size
-    src = _zxing_source(img.tobytes(), w, h)
-    if src is None:
-        return None
+    data = img.tobytes()
     try:
-        bmp = _ZXING['bmp'](_ZXING['hb'](src))
-        reader = _ZXING['reader']()
-        hints = _ZXING.get('hints')
-        res = reader.decode(bmp, hints) if hints is not None else reader.decode(bmp)
-        _ZXING['ok'] = _ZXING.get('ok', 0) + 1
-        return res.getText() or None
+        text = bridge.decode(data, w, h)
+        if text:
+            _ZXING['ok'] = _ZXING.get('ok', 0) + 1
+            return text
+        _note_bridge_error(bridge)
+        return None
     except Exception as e:
-        _zx_note(e)
+        # 数组传参失败：写临时文件，让 Java 自己读 byte[]
+        try:
+            from jnius import autoclass
+            if not _BRIDGE.get('tmp'):
+                PA = autoclass('org.kivy.android.PythonActivity')
+                d = PA.mActivity.getCacheDir()
+                _BRIDGE['tmp'] = os.path.join(str(d.getAbsolutePath()),
+                                              '_zxing_frame.bin')
+            with open(_BRIDGE['tmp'], 'wb') as f:
+                f.write(data)
+            text = bridge.decodeFile(_BRIDGE['tmp'], w, h)
+            _BRIDGE['via'] = 'file'
+            if text:
+                _ZXING['ok'] = _ZXING.get('ok', 0) + 1
+                return text
+            _note_bridge_error(bridge)
+            return None
+        except Exception as e2:
+            _zx_note(e)
+            _zx_note(e2)
+            return None
+
+
+def _zxing_scan(pil_img):
+    return _zxing_try(pil_img, 1.0)
+
+
+def _zxing_crop_try(pil_img, ratio=0.7, scale=2.0):
+    """裁中心区域后放大识别：应对「二维码只占画面一小块」的录屏。"""
+    try:
+        img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
+        w, h = img.size
+        cw, ch = int(w * ratio), int(h * ratio)
+        box = ((w - cw) // 2, (h - ch) // 2,
+               (w - cw) // 2 + cw, (h - ch) // 2 + ch)
+        return _zxing_try(img.crop(box), scale)
+    except Exception:
         return None
 
 
@@ -1009,7 +995,7 @@ def decode_qr(pil_img, mode='auto'):
     t = _zxing_scan(pil_img)
     if t:
         return t
-    if _ZXING.get('off'):
+    if _BRIDGE.get('off'):
         return None
     # 原尺寸读不出（模块只有 2~3px）时放大再试一次
     t = _zxing_try(pil_img, 1.5)
@@ -1811,12 +1797,12 @@ class RootWidget(BoxLayout):
                  '源文件: %s' % path,
                  'v2=%s 进度=%s 识别帧=%s' % (getattr(rb, 'v2', None),
                                           rb.progress(), getattr(rb, 'frames', 0)),
-                 'ZXing: off=%s load_err=%s hints_err=%s use_file=%s file_off=%s '
+                 'ZXing: off=%s load_err=%s autoclass_err=%s via=%s '
                  'ok=%s 未找到=%s 其他异常=%s' % (
-                     _ZXING.get('off'), _ZXING.get('load_err'),
-                     _ZXING.get('hints_err'), _ZXING.get('use_file'),
-                     _ZXING.get('file_off'), _ZXING.get('ok'),
-                     _ZXING.get('nf'), _ZXING.get('other'))]
+                     _BRIDGE.get('off'), _ZXING.get('load_err'),
+                     _ZXING.get('autoclass_err'), _BRIDGE.get('via'),
+                     _ZXING.get('ok'), _ZXING.get('nf'),
+                     _ZXING.get('other'))]
         for e in (_ZXING.get('errs') or []):
             lines.append('  异常: ' + e)
         return _debug_log(lines)
