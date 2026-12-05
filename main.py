@@ -848,6 +848,23 @@ def _bridge_via_loadclass():
     return loader.loadClass(_BRIDGE_CLS).newInstance()
 
 
+def _bridge_via_system_loader():
+    """java.lang.ClassLoader.getSystemClassLoader()（Android 上通常就是 app loader）。"""
+    from jnius import autoclass
+    CL = autoclass('java.lang.ClassLoader')
+    return CL.getSystemClassLoader().loadClass(_BRIDGE_CLS).newInstance()
+
+
+def _bridge_via_context_loader():
+    """当前线程的 ContextClassLoader（p4a 可能设置过）。"""
+    from jnius import autoclass
+    Thread = autoclass('java.lang.Thread')
+    loader = Thread.currentThread().getContextClassLoader()
+    if loader is None:
+        raise RuntimeError('context classloader is null')
+    return loader.loadClass(_BRIDGE_CLS).newInstance()
+
+
 def _qr_bridge():
     """懒加载 Java 桥 QrBridge，按两种加载方式依次尝试。"""
     if _BRIDGE.get('off'):
@@ -855,7 +872,9 @@ def _qr_bridge():
     if _BRIDGE.get('obj') is not None:
         return _BRIDGE['obj']
     for via, fn in (('autoclass', _bridge_via_autoclass),
-                    ('loadClass', _bridge_via_loadclass)):
+                    ('loadClass', _bridge_via_loadclass),
+                    ('systemLoader', _bridge_via_system_loader),
+                    ('contextLoader', _bridge_via_context_loader)):
         try:
             obj = fn()
             # 构造成功后再调一次桥的方法，确认真能用
