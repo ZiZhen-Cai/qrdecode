@@ -73,6 +73,21 @@ public class QrBridge {
         return lastError;
     }
 
+    /**
+     * 自检：把 zxing 链路（反射）初始化一遍，返回 "ok" 或 "init: <异常>"。
+     * 由 Python 在 Android UI 线程预热时调用，用于把「桥本身可用但 zxing 类
+     * 缺失」这类问题当场暴露出来。
+     */
+    public String selfTest() {
+        try {
+            init();
+            return "ok";
+        } catch (Throwable t) {
+            String m = t.getMessage();
+            return "init: " + t.getClass().getSimpleName() + ": " + (m == null ? "" : m);
+        }
+    }
+
     /** 灰度字节（Y 平面，长度 w*h）直接解码。 */
     public String decode(byte[] gray, int w, int h) {
         if (gray == null || w <= 0 || h <= 0 || gray.length < w * h) {
