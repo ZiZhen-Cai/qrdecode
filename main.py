@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# build-retry: 2026-12-05（Run #30 构建步骤失败，无日志权限，重试）
+# v2.9: JNI 预热（Android UI 线程解析类）+ ZXing 兜底链路（2.8 真机 ClassNotFound 根因修复）
 """
 安卓二维码文件解析器（Kivy）
 
@@ -821,21 +821,131 @@ def _zbar_scan(pil_img, max_side=None):
 
 
 _ZXING = {}      # 统计/诊断
-_BRIDGE = {}     # QrBridge 实例缓存
-
-
-def _app_class_loader():
-    from jnius import autoclass
-    PA = autoclass('org.kivy.android.PythonActivity')
-    return PA.mActivity.getClassLoader()
-
+_BRIDGE = {}     # QrBridge 实例缓存（必须在带 app classloader 的线程里创建）
+_PYZX = {}       # 纯 pyjnius 版 ZXing 兜底（类同样要在 UI 线程预热）
 
 _BRIDGE_CLS = 'org.getfile.QrBridge'
 
+# worker 线程会用到、但必须提前在 UI 线程解析好的 Java 类
+# （pyjnius 在普通 Python 线程里无法 FindClass 新的 app 类，见 _jni_warmup 说明）
+_PRELOAD_CLASSES = (
+    'android.content.Context',
+    'android.os.PowerManager',
+    'android.provider.MediaStore$Downloads',
+    'android.content.ContentValues',
+    'android.content.Intent',
+    'android.net.Uri',
+    'android.graphics.Bitmap',
+    'android.graphics.Bitmap$CompressFormat',
+    'java.io.ByteArrayOutputStream',
+    'java.io.FileOutputStream',
+    'java.util.HashMap',
+    _BRIDGE_CLS,
+)
+
+
+def _jni_warmup():
+    """在 Android UI 线程里预热 JNI（解析类 + 建好解码桥）。
+
+    【2.8 真机根因】pyjnius 的 autoclass 走 JNI `FindClass`，而 FindClass 用的是
+    **调用线程**的 ClassLoader。Kivy 的解码跑在 Python 自建线程里（没有 Java 栈帧），
+    FindClass 只能落到 boot classloader —— 日志里就是
+    `DexPathList[[directory "."], nativeLibraryDirectories=[/system/lib64…]]`。
+    于是任何「尚未被 VM 加载过」的 app 类都会 ClassNotFoundException，即使它明明
+    就在 APK 里（解包可见 classes4.dex 中的 org/getfile/QrBridge）。
+    PythonActivity 之所以能 autoclass，是因为它在启动时已被加载/缓存。
+    对策：在 Android UI 线程（真 Java 线程，loader=app PathClassLoader）里先
+    解析一次，worker 线程之后只走已缓存的方法 ID，不再做类查找。
+    """
+    notes = []
+    from jnius import autoclass
+    for name in _PRELOAD_CLASSES:
+        try:
+            autoclass(name)
+        except Exception as e:
+            notes.append('预热失败 %s(%s)' % (_short(name, 34), _short(e, 40)))
+    # 1) Java 解码桥（每帧一次 JNI 调用，最快）
+    try:
+        obj = autoclass(_BRIDGE_CLS)()
+        st = str(obj.selfTest())
+        notes.append('桥:%s' % _short(st, 80))
+        if st.startswith('ok'):
+            _BRIDGE['obj'] = obj
+            _BRIDGE['via'] = 'ui'
+    except Exception as e:
+        notes.append('桥失败:%s' % _short('%s: %s' % (type(e).__name__, e), 90))
+    # 2) 桥不可用时的兜底：纯 pyjnius 直接调 zxing
+    try:
+        notes.append('pyzx:%s' % _pyzx_prepare())
+    except Exception as e:
+        notes.append('pyzx失败:%s' % _short(str(e), 60))
+    _BRIDGE['warm'] = ' ｜ '.join(notes)
+    return _BRIDGE['warm']
+
+
+def _pyzx_prepare():
+    """预热纯 pyjnius 版 ZXing 链路，返回状态字符串（'ok' 表示可用）。
+
+    只在 QrBridge 用不了时才会被调用；同样必须在 UI 线程里跑。
+    """
+    if _PYZX.get('state') == 'ok':
+        return 'ok'
+    from jnius import autoclass
+    P = _PYZX
+    P['src'] = autoclass('com.google.zxing.PlanarYUVLuminanceSource')
+    P['hb'] = autoclass('com.google.zxing.common.HybridBinarizer')
+    P['bmp'] = autoclass('com.google.zxing.BinaryBitmap')
+    P['reader'] = autoclass('com.google.zxing.qrcode.QRCodeReader')
+    # decode() 的返回值类型：不在预热里解析，worker 线程拿不到 proxy（会被当成未知类）
+    P['result'] = autoclass('com.google.zxing.Result')
+    hints = autoclass('java.util.HashMap')()
+    try:
+        DHT = autoclass('com.google.zxing.DecodeHintType')
+        hints.put(DHT.TRY_HARDER, True)
+        try:
+            hints.put(DHT.ALSO_INVERTED, True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    P['hints'] = hints
+    # 自检：4x4 空白图必定 NotFoundException；能抛它就说明 zxing 链路通了
+    try:
+        P['reader']().decode(
+            P['bmp'](P['hb'](P['src'](b'\x00' * 16, 4, 4, 0, 0, 4, 4, False))),
+            hints)
+        P['state'] = 'ok'
+    except Exception as e:
+        msg = str(e)
+        if 'NotFound' in msg or 'notfound' in msg.lower():
+            P['state'] = 'ok'
+        else:
+            raise RuntimeError(_short(msg, 100))
+    return P['state']
+
+
+def _pyzx_try(data, w, h):
+    """纯 pyjnius 解一次（QrBridge 不可用时的兜底路径）。"""
+    if _PYZX.get('state') != 'ok':
+        return None
+    try:
+        P = _PYZX
+        bb = P['bmp'](P['hb'](P['src'](data, w, h, 0, 0, w, h, False)))
+        res = P['reader']().decode(bb, P['hints'])
+        text = res.getText() if res is not None else None
+        if text:
+            _ZXING['ok'] = _ZXING.get('ok', 0) + 1
+            _ZXING['py'] = _ZXING.get('py', 0) + 1
+        else:
+            _zx_note(None, 'nf')
+        return text
+    except Exception as e:
+        _zx_note(e, 'nf' if 'NotFound' in str(e) else 'other')
+        return None
+
 
 def _bridge_via_autoclass():
-    """直接 autoclass 构造。注意：pyjnius 可能"延迟"到调用时才真正加载类，
-    所以必须在这里就构造一次，让 ClassNotFound 当场暴露。"""
+    """直接 autoclass 构造（仅作预热失败后的兜底：worker 线程里大概率 ClassNotFound）。"""
     from jnius import autoclass
     return autoclass(_BRIDGE_CLS)()
 
@@ -866,18 +976,18 @@ def _bridge_via_context_loader():
 
 
 def _qr_bridge():
-    """懒加载 Java 桥 QrBridge，按两种加载方式依次尝试。"""
-    if _BRIDGE.get('off'):
-        return None
+    """返回 QrBridge 实例。正常路径是预热（UI 线程）里建好的那个。"""
     if _BRIDGE.get('obj') is not None:
         return _BRIDGE['obj']
+    if _BRIDGE.get('off'):
+        return None
+    # 预热没跑成才会走到这里：在 worker 线程里硬试（大概率 ClassNotFound，留作兜底）
     for via, fn in (('autoclass', _bridge_via_autoclass),
                     ('loadClass', _bridge_via_loadclass),
                     ('systemLoader', _bridge_via_system_loader),
                     ('contextLoader', _bridge_via_context_loader)):
         try:
             obj = fn()
-            # 构造成功后再调一次桥的方法，确认真能用
             obj.getLastError()
             _BRIDGE['obj'] = obj
             _BRIDGE['via'] = via
@@ -885,20 +995,11 @@ def _qr_bridge():
             return obj
         except Exception as e:
             msg = '%s: %s' % (type(e).__name__, str(e))
-            _BRIDGE.setdefault('errs', {})[via] = msg[:400]
+            _BRIDGE.setdefault('errs', {})[via] = msg[:300]
             print('[qrbridge]', via, 'failed:', msg[:160])
     _BRIDGE['off'] = True
     errs = _BRIDGE.get('errs') or {}
-    _ZXING['load_err'] = errs.get('loadClass') or errs.get('autoclass') or 'unknown'
-    # 探针：用同一个 loader 加载 p4a 自己的类。能加载 → 是 jar 没进 APK；
-    # 不能加载 → 是这个 loader 本身看不到 app dex。
-    try:
-        from jnius import autoclass
-        PA = autoclass('org.kivy.android.PythonActivity')
-        PA.mActivity.getClassLoader().loadClass('org.kivy.android.PythonActivity')
-        _BRIDGE['probe'] = 'ok(p4a 类可加载 → 桥类漏打包)'
-    except Exception as e:
-        _BRIDGE['probe'] = 'fail: %s: %s' % (type(e).__name__, str(e)[:120])
+    _ZXING['load_err'] = errs.get('autoclass') or errs.get('loadClass') or 'unknown'
     return None
 
 
@@ -919,15 +1020,19 @@ def _zx_note(e, kind='other'):
 
 
 def _zxing_status():
+    """一行状态：优先显示桥/兜底的实际可用性（界面与日志共用）。"""
+    if _BRIDGE.get('obj') is not None:
+        errs = _ZXING.get('errs')
+        if errs:
+            return 'ZXing异常(%s)' % _short(errs[-1], 34)
+        return 'ZXing正常(未识别%d帧)' % _ZXING.get('nf', 0)
+    if _PYZX.get('state') == 'ok':
+        return 'ZXing正常(pyjnius兜底)'
+    if _BRIDGE.get('warm'):
+        return 'ZXing不可用(%s)' % _short(_BRIDGE['warm'], 70)
     if _BRIDGE.get('off'):
-        return 'ZXing不可用(%s)' % str(_ZXING.get('load_err', ''))[:60]
-    if not _BRIDGE.get('obj'):
-        return 'ZXing未加载'
-    errs = _ZXING.get('errs')
-    tail = '｜' + str(_BRIDGE.get('via', ''))
-    if errs:
-        return 'ZXing异常(%s)%s' % (errs[0][:40], tail)
-    return 'ZXing正常(未识别%d帧)%s' % (_ZXING.get('nf', 0), tail)
+        return 'ZXing不可用(%s)' % _short(_ZXING.get('load_err', ''), 50)
+    return 'ZXing预热中…'
 
 
 def _debug_log(lines):
@@ -957,45 +1062,47 @@ def _note_bridge_error(bridge):
 
 
 def _zxing_try(pil_img, scale):
-    """按指定缩放识别一次；scale>1 时先放大（小模块更易被检测到）。"""
-    bridge = _qr_bridge()
-    if bridge is None:
-        return None
+    """按指定缩放识别一次；scale>1 时先放大（小模块更易被检测到）。
+
+    优先用 Java 桥 QrBridge（一次 JNI 调用）；桥不可用时走纯 pyjnius 链路。
+    """
     img = pil_img if pil_img.mode == 'L' else pil_img.convert('L')
     if scale != 1.0:
         img = img.resize((int(img.width * scale), int(img.height * scale)),
                          Image.LANCZOS)
     w, h = img.size
     data = img.tobytes()
-    try:
-        text = bridge.decode(data, w, h)
-        if text:
-            _ZXING['ok'] = _ZXING.get('ok', 0) + 1
-            return text
-        _note_bridge_error(bridge)
-        return None
-    except Exception as e:
-        # 数组传参失败：写临时文件，让 Java 自己读 byte[]
+    bridge = _qr_bridge()
+    if bridge is not None:
         try:
-            from jnius import autoclass
-            if not _BRIDGE.get('tmp'):
-                PA = autoclass('org.kivy.android.PythonActivity')
-                d = PA.mActivity.getCacheDir()
-                _BRIDGE['tmp'] = os.path.join(str(d.getAbsolutePath()),
-                                              '_zxing_frame.bin')
-            with open(_BRIDGE['tmp'], 'wb') as f:
-                f.write(data)
-            text = bridge.decodeFile(_BRIDGE['tmp'], w, h)
-            _BRIDGE['via'] = 'file'
+            text = bridge.decode(data, w, h)
             if text:
                 _ZXING['ok'] = _ZXING.get('ok', 0) + 1
                 return text
             _note_bridge_error(bridge)
-            return None
-        except Exception as e2:
-            _zx_note(e)
-            _zx_note(e2)
-            return None
+        except Exception as e:
+            # 数组传参失败：写临时文件，让 Java 自己读 byte[]
+            try:
+                from jnius import autoclass
+                if not _BRIDGE.get('tmp'):
+                    PA = autoclass('org.kivy.android.PythonActivity')
+                    d = PA.mActivity.getCacheDir()
+                    _BRIDGE['tmp'] = os.path.join(str(d.getAbsolutePath()),
+                                                  '_zxing_frame.bin')
+                with open(_BRIDGE['tmp'], 'wb') as f:
+                    f.write(data)
+                text = bridge.decodeFile(_BRIDGE['tmp'], w, h)
+                _BRIDGE['via'] = 'file'
+                if text:
+                    _ZXING['ok'] = _ZXING.get('ok', 0) + 1
+                    return text
+                _note_bridge_error(bridge)
+            except Exception as e2:
+                _zx_note(e)
+                _zx_note(e2)
+    else:
+        _qr_bridge()      # 触发一次诊断记录
+    return _pyzx_try(data, w, h)
 
 
 def _zxing_scan(pil_img):
@@ -1033,8 +1140,8 @@ def decode_qr(pil_img, mode='auto'):
     t = _zxing_scan(pil_img)
     if t:
         return t
-    if _BRIDGE.get('off'):
-        return None
+    if _BRIDGE.get('obj') is None and _PYZX.get('state') != 'ok':
+        return None       # 两条 ZXing 路径都不可用，别做无用的放大重试
     # 原尺寸读不出（模块只有 2~3px）时放大再试一次
     t = _zxing_try(pil_img, 1.5)
     if t:
@@ -1386,7 +1493,7 @@ class _ParallelDecoder(object):
                 pass
 
 
-def decode_frames_parallel(make_iter, rb, progress_cb, bail_after=40):
+def decode_frames_parallel(make_iter, rb, progress_cb, bail_after=24):
     """并行解码：主进程取帧，多个 fork 子进程并行识别。
 
     帧之间互相独立（协议按序号重组），乱序返回不影响正确性。
@@ -1531,10 +1638,10 @@ class RootWidget(BoxLayout):
         self.btn_pick.bind(on_press=self.pick_file)
         self.add_widget(self.btn_pick)
 
-        status_card = Card(orientation='vertical', size_hint_y=None, height=dp(230),
+        status_card = Card(orientation='vertical', size_hint_y=None, height=dp(252),
                            padding=dp(14), spacing=dp(10))
         self.status = Label(text='等待选择文件…', color=CLR_TEXT,
-                            font_size=dp(14), halign='left', valign='top')
+                            font_size=dp(13.5), halign='left', valign='top')
         self.status.bind(size=lambda s, *a: setattr(s, 'text_size', (s.width, None)))
         status_card.add_widget(self.status)
         self.progress = RoundedProgress(max=100, value=0, size_hint_y=None,
@@ -1600,6 +1707,8 @@ class RootWidget(BoxLayout):
         self._wl_note = ''           # 唤醒锁状态（worker 线程更新）
         self._cpu = CpuMeter()
         Clock.schedule_interval(self._refresh_stats, 0.5)
+        # 稍等界面起来再预热 JNI（UI 线程投递需要 Activity 已在运行）
+        Clock.schedule_once(lambda dt: self._warmup_jni(), 0.5)
 
     def _sync_bg(self, *a):
         self._bgrect.pos = self.pos
@@ -1784,7 +1893,7 @@ class RootWidget(BoxLayout):
                     Clock.schedule_once(lambda dt: self._set_status(
                         '并行解码不可用，回退单线程…', CLR_SUB))
             if not used_parallel:
-                decode_frames_sequential(make_iter, rb, progress, bail_after=40)
+                decode_frames_sequential(make_iter, rb, progress, bail_after=24)
 
             # 二遍重扫：zbar 对 QR v20+ 密集码几乎读不出（PC 用 zxing 才正常），
             # 这里改用 ZXing(Java) 在主进程重扫一遍；JNI 只在主进程可用。
@@ -1835,17 +1944,31 @@ class RootWidget(BoxLayout):
                  '源文件: %s' % path,
                  'v2=%s 进度=%s 识别帧=%s' % (getattr(rb, 'v2', None),
                                           rb.progress(), getattr(rb, 'frames', 0)),
-                 'ZXing: off=%s via=%s ok=%s 未找到=%s 其他异常=%s' % (
+                 'ZXing: off=%s via=%s ok=%s 未找到=%s 其他异常=%s 兜底=%s' % (
                      _BRIDGE.get('off'), _BRIDGE.get('via'),
                      _ZXING.get('ok'), _ZXING.get('nf'),
-                     _ZXING.get('other'))]
+                     _ZXING.get('other'), _PYZX.get('state'))]
+        if _BRIDGE.get('warm'):
+            lines.append('  预热(UI线程): %s' % _BRIDGE['warm'])
         for k, v in (_BRIDGE.get('errs') or {}).items():
             lines.append('  加载失败[%s]: %s' % (k, v))
-        if _BRIDGE.get('probe'):
-            lines.append('  loader探针: %s' % _BRIDGE['probe'])
         for e in (_ZXING.get('errs') or []):
             lines.append('  异常: ' + e)
         return _debug_log(lines)
+
+    def _warmup_jni(self):
+        """启动后立刻在 Android UI 线程预热 JNI（类解析 + 解码桥）。
+
+        这样即使预热失败，界面也能第一时间显示原因，而不是跑了半天才报
+        「ZXing不可用」。预热必须在真 Java 线程里做，原因见 _jni_warmup() 注释。
+        """
+        def _job():
+            try:
+                _jni_warmup()
+            except Exception as e:
+                _BRIDGE['warm'] = '预热异常: %s' % _short(e, 80)
+        if not _post_to_ui_thread(_job):
+            _job()          # UI 线程投递不可用时退回当前线程（至少缓存已加载的类）
 
     def _set_phase(self, name):
         """切换扫描阶段：重置进度基数，界面会显示阶段名。"""
