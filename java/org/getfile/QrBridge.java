@@ -6,28 +6,26 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.EnumMap;
-import java.util.List;
 import java.util.Map;
 
 /**
- * 二维码解码桥（Java 侧）。
+ * 二维码解码桥（反射实现，编译期零依赖）。
  *
- * 解码器按可用性择优：
- *   1) ML Kit（com.google.mlkit:barcode-scanning，Google 工业级实现）—— 主力。
- *      v30+ 高密度码在 ~4.8px/模块 时，zxing-java 的采样误差会让格式信息解不出来
- *      （真机 2.9 实测：3012 帧里 FormatException/ChecksumException 4710 次、只认出 21 帧，
- *      而同一视频 PC 的 zxing-cpp 命中 87%），ML Kit 没有这个问题，且更快。
- *   2) zxing core —— ML Kit 不可用时的兜底，原尺寸失败后再试 2x 最近邻放大
- *      （放大能减半 GridSampler 的亚像素误差）。
+ * 【为什么反射】p4a 编译 android.add_src 的 Java 源码时，classpath 里没有
+ * android.gradle_dependencies 的 jar（v3.0 带 import 编译直接构建失败），
+ * 所以 zxing 只能反射调用。
  *
- * 【为什么全部用反射】p4a 编译 android.add_src 的 Java 源码时，classpath 里**没有**
- * android.gradle_dependencies 的 jar（v3.0 首次带 import 编译 → CI 构建失败），
- * 所以 ML Kit 与 zxing 都只能反射调用，编译期零依赖。
- *
- * pyjnius 只能调用 p4a 一起编译的类（android.add_src），所以本类必须放在 java/ 源码目录。
+ * 【v3.0 解码策略】真机 2.9 日志：3012 帧里 FormatException/ChecksumException 4710 次、
+ * 只认出 21 帧，而同一视频 PC 的 zxing-cpp 命中 87% —— 图像本身没问题（解包 APK 与本地
+ * 实验都验证过），是 zxing-java 在 ~4.8px/模块 的 v33 码上采样精度不够。
+ * 为此逐级尝试，命中即止：
+ *   ① 原尺寸 + 无 hints（密集码里 1:1:3:1:1 的假特征点很多，TRY_HARDER 反而可能挑错三连点）
+ *   ② 原尺寸 + TRY_HARDER
+ *   ③ 2x 最近邻放大 + 无 hints（放大把 GridSampler 的亚像素误差减半）
+ *   ④ 2x 最近邻放大 + TRY_HARDER
+ * lastMode 记录命中档位，便于诊断。
  */
 public class QrBridge {
-    // ---------- zxing（反射） ----------
     private static volatile boolean inited = false;
     private static Throwable initErr = null;
     private static Constructor<?> srcCtor;
@@ -38,16 +36,6 @@ public class QrBridge {
     private static Method getTextMethod;
     private static Object hints;
 
-    // ---------- ML Kit（反射） ----------
-    private static volatile boolean mlInited = false;
-    private static Object mlScanner = null;        // BarcodeScanner 实例
-    private static Method mlProcess;               // BarcodeScanner.process(InputImage)
-    private static Method mlFromByteArray;         // InputImage.fromByteArray(byte[],int,int,int,int)
-    private static Method mlGetRawText;            // Barcode.getRawText()
-    private static Method mlAwait;                 // Tasks.await(Task)
-    private static int mlFmtNv21 = 17;             // InputImage.IMAGE_FORMAT_NV21
-    private static Throwable mlErr = null;
-
     private volatile String lastError = "";
     private volatile String lastMode = "";
 
@@ -55,7 +43,7 @@ public class QrBridge {
         return lastError;
     }
 
-    /** 最近一次成功解码用的解码器：ml / zx1 / zx2。 */
+    /** 最近一次成功解码用的档位：zx1 / zx1h / zx2 / zx2h。 */
     public String getLastMode() {
         return lastMode;
     }
@@ -100,59 +88,20 @@ public class QrBridge {
         }
     }
 
-    private static synchronized void initML() {
-        if (mlInited) {
-            return;
-        }
-        mlInited = true;     // 只尝试一次（失败也不再重试，避免每帧都抛）
-        try {
-            Class<?> scanning = Class.forName("com.google.mlkit.vision.barcode.BarcodeScanning");
-            Class<?> scannerCls = Class.forName("com.google.mlkit.vision.barcode.BarcodeScanner");
-            Class<?> barcode = Class.forName("com.google.mlkit.vision.barcode.common.Barcode");
-            Class<?> optsCls = Class.forName("com.google.mlkit.vision.barcode.BarcodeScannerOptions");
-            Class<?> builderCls = Class
-                    .forName("com.google.mlkit.vision.barcode.BarcodeScannerOptions$Builder");
-            Class<?> inputImage = Class.forName("com.google.mlkit.vision.common.InputImage");
-            Class<?> taskCls = Class.forName("com.google.android.gms.tasks.Task");
-
-            Object builder = builderCls.getConstructor().newInstance();
-            int qrFormat = barcode.getField("FORMAT_QR_CODE").getInt(null);
-            builderCls.getMethod("setBarcodeFormats", int[].class)
-                    .invoke(builder, (Object) new int[] {qrFormat});
-            Object opts = builderCls.getMethod("build").invoke(builder);
-
-            mlScanner = scanning.getMethod("getClient", optsCls).invoke(null, opts);
-            mlProcess = scannerCls.getMethod("process", inputImage);
-            mlFromByteArray = inputImage.getMethod("fromByteArray", byte[].class,
-                    int.class, int.class, int.class, int.class);
-            mlGetRawText = barcode.getMethod("getRawText");
-            mlAwait = Class.forName("com.google.android.gms.tasks.Tasks")
-                    .getMethod("await", taskCls);
-            mlFmtNv21 = inputImage.getField("IMAGE_FORMAT_NV21").getInt(null);
-        } catch (Throwable t) {
-            mlScanner = null;
-            mlErr = t;
-        }
-    }
-
     /**
-     * 自检：分别初始化 zxing 反射链路与 ML Kit，返回 "ok: zxing=.. mlkit=.." 或 "fail: .."。
-     * Python 在 Android UI 线程预热时调用，界面/日志里能直接看到哪个解码器可用。
+     * 自检：初始化 zxing 反射链路，返回 "ok" 或 "init: <异常>"。
+     * Python 在 Android UI 线程预热时调用，界面/日志里能直接看到结果。
      */
     public String selfTest() {
-        String zx;
-        String ml;
         try {
             init();
-            zx = "ok";
+            return "ok: zxing init ok";
         } catch (Throwable t) {
-            zx = "fail:" + t.getClass().getSimpleName();
+            Throwable c = (t instanceof InvocationTargetException && t.getCause() != null)
+                    ? t.getCause() : t;
+            String m = c.getMessage();
+            return "init: " + c.getClass().getSimpleName() + ": " + (m == null ? "" : m);
         }
-        initML();
-        ml = (mlScanner != null) ? "ok" : ("fail:" + oneLine(mlErr));
-        String detail = "zxing=" + zx + " mlkit=" + ml;
-        return (zx.startsWith("ok") || ml.startsWith("ok")) ? ("ok: " + detail)
-                : ("fail: " + detail);
     }
 
     private static String oneLine(Throwable t) {
@@ -176,24 +125,22 @@ public class QrBridge {
                     + " need=" + (w * h);
             return null;
         }
-        // 1) ML Kit：主力解码器
-        String t = mlRun(gray, w, h);
+        String t = zxRun(gray, w, h, null, "zx1");
         if (t != null) {
-            lastMode = "ml";
             return t;
         }
-        if (mlScanner != null) {
-            return null;         // ML Kit 可用就以它为准，不再额外烧 zxing 的时间
-        }
-        // 2) zxing 兜底：原尺寸 → 2x 放大
-        t = zxRun(gray, w, h, "zx1");
+        t = zxRun(gray, w, h, hints, "zx1h");
         if (t != null) {
             return t;
         }
         if ((long) w * h <= 2600000L) {
             byte[] up = upscale2(gray, w, h);
             if (up != null) {
-                t = zxRun(up, w * 2, h * 2, "zx2");
+                t = zxRun(up, w * 2, h * 2, null, "zx2");
+                if (t != null) {
+                    return t;
+                }
+                t = zxRun(up, w * 2, h * 2, hints, "zx2h");
                 if (t != null) {
                     return t;
                 }
@@ -236,54 +183,14 @@ public class QrBridge {
         return decode(buf, w, h);
     }
 
-    // ==================== ML Kit ====================
-
-    private String mlRun(byte[] gray, int w, int h) {
-        initML();
-        if (mlScanner == null) {
-            return null;
-        }
-        if ((w & 1) != 0 || (h & 1) != 0) {
-            lastError = "ml: odd size " + w + "x" + h;
-            return null;
-        }
-        try {
-            int ySize = w * h;
-            // NV21 = Y 平面 + 半尺寸 VU；QR 只用亮度，色度填 0 即可
-            byte[] nv21 = new byte[ySize + ySize / 2];
-            System.arraycopy(gray, 0, nv21, 0, ySize);
-            Object img = mlFromByteArray.invoke(null, nv21, w, h, 0, mlFmtNv21);
-            Object task = mlProcess.invoke(mlScanner, img);
-            Object res = mlAwait.invoke(null, task);
-            if (!(res instanceof List)) {
-                lastError = "ml: bad result";
-                return null;
-            }
-            List<?> list = (List<?>) res;
-            for (int i = 0; i < list.size(); i++) {
-                Object t = mlGetRawText.invoke(list.get(i));
-                if (t instanceof String && ((String) t).length() > 0) {
-                    return (String) t;
-                }
-            }
-            lastError = "notfound";
-            return null;
-        } catch (Throwable e) {
-            lastError = "ml: " + oneLine(e);
-            return null;
-        }
-    }
-
-    // ==================== zxing（兜底） ====================
-
-    private String zxRun(byte[] gray, int w, int h, String mode) {
+    private String zxRun(byte[] gray, int w, int h, Object useHints, String mode) {
         try {
             init();
             Object src = srcCtor.newInstance(gray, w, h, 0, 0, w, h, Boolean.FALSE);
             Object hb = hbCtor.newInstance(src);
             Object bmp = bmpCtor.newInstance(hb);
             Object reader = qrReaderCls.getConstructor().newInstance();
-            Object res = decodeMethod.invoke(reader, bmp, hints);
+            Object res = decodeMethod.invoke(reader, bmp, useHints);
             if (res == null) {
                 lastError = "null result";
                 return null;
@@ -304,7 +211,7 @@ public class QrBridge {
             }
             return null;
         } catch (Throwable t) {
-            lastError = t.getClass().getSimpleName() + ": " + t.getMessage();
+            lastError = oneLine(t);
             return null;
         }
     }
