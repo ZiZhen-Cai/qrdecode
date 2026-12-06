@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# v2.9: JNI 预热（Android UI 线程解析类）+ ZXing 兜底链路（2.8 真机 ClassNotFound 根因修复）
+# v3.0: 解码器换 ML Kit（v33 密集码 zxing-java 解不出）+ 跳帧/去重提速
 """
 安卓二维码文件解析器（Kivy）
 
@@ -1273,8 +1273,8 @@ def _bitmap_to_payload(bmp, path, state):
     return payload
 
 
-def iter_video_frames(path):
-    """逐帧产出视频帧（'jpg' 负载）。
+def iter_video_frames(path, step=1):
+    """逐帧产出视频帧（'jpg' 负载）。step>1 时只取每 step 帧（跳帧解码用）。
 
     - 帧数可用时逐帧 getFrameAtIndex（API 28+）；退化用
       getFrameAtTime(t, 3=OPTION_CLOSEST)（注意 option=2 是 CLOSEST_SYNC，
@@ -1289,6 +1289,7 @@ def iter_video_frames(path):
     mmr = MMR()
     mmr.setDataSource(path)
     state = {'mem_ok': True, 'tmp': None}
+    step = max(1, int(step or 1))
     try:
         frame_count = 0
         try:
@@ -1298,19 +1299,21 @@ def iter_video_frames(path):
         except Exception:
             frame_count = 0
         if frame_count > 0:
-            for i in range(frame_count):
+            idxs = list(range(0, frame_count, step))
+            total = len(idxs)
+            for k, i in enumerate(idxs):
                 try:
                     bmp = mmr.getFrameAtIndex(i)
                 except Exception:
                     bmp = None
-                yield i + 1, frame_count, _bitmap_to_payload(bmp, path, state)
+                yield k + 1, total, _bitmap_to_payload(bmp, path, state)
         else:
             duration_ms = 0
             try:
                 duration_ms = int(mmr.extractMetadata(_META_DURATION) or 0)
             except Exception:
                 pass
-            step_ms = 100
+            step_ms = 100 * step
             total = max(1, duration_ms // step_ms)
             for i in range(total):
                 try:
@@ -1334,16 +1337,53 @@ def iter_video_frames(path):
 
 # ==================== 解码驱动（单线程 / 并行） ====================
 
+# 失败排查用：把 ZXing 重扫阶段的头几帧原样落盘（PNG），方便离线比对画质
+_DUMP = {'dir': None, 'n': 0, 'stats': []}
+
+
+def _debug_dir():
+    """App 外部私有目录下的 frames/（导出原图用；失败返回 None）。"""
+    try:
+        from jnius import autoclass
+        PA = autoclass('org.kivy.android.PythonActivity')
+        d = PA.mActivity.getExternalFilesDir(None)
+        p = os.path.join(str(d.getAbsolutePath()), 'frames')
+        os.makedirs(p, exist_ok=True)
+        return p
+    except Exception:
+        return None
+
+
+def _maybe_dump_frame(img, mode):
+    """二遍重扫的前 3 帧：存 PNG + 记录尺寸/极值/均值（诊断画质用）。"""
+    if mode != 'zxing' or not _DUMP.get('dir') or _DUMP['n'] >= 3:
+        return
+    try:
+        im = img if img.mode == 'L' else img.convert('L')
+        name = 'zx_%d_%dx%d.png' % (_DUMP['n'], im.width, im.height)
+        im.save(os.path.join(_DUMP['dir'], name))
+        px = im.getdata()
+        total = im.width * im.height
+        mean = sum(px) / float(total)
+        _DUMP['stats'].append('%s ext=%s mean=%.0f' % (name, im.getextrema(), mean))
+        _DUMP['n'] += 1
+    except Exception:
+        pass
+
+
 def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
-                            bail_after=None, frame_step=1):
+                            bail_after=None, frame_step=1, dedupe=False):
     """单线程逐帧解码。make_iter 为帧源工厂（调用时才创建帧源）。
 
     mode='zxing'   二遍重扫用（v2 密集码 zbar 读不出时）
     bail_after     前 N 帧一帧都没识别出来就提前放弃本次扫描（省时间，
                    交给 ZXing 二遍重扫），默认 None=不提前结束
+    dedupe         连续重复帧只解一次（录屏里同一张码会连播十几帧，省 80% 算力）
     """
     frame_iter = make_iter()
     processed = 0
+    prev_sig = None
+    tries = 0
     try:
         for idx, total, payload in frame_iter:
             if rb.is_done():
@@ -1358,7 +1398,19 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
                 try:
                     img = _payload_to_image(payload)
                     try:
-                        text = decode_qr(img, mode)
+                        sig = None
+                        if dedupe:
+                            try:
+                                sig = img.resize((16, 16)).tobytes()
+                            except Exception:
+                                sig = None
+                        if dedupe and sig is not None and sig == prev_sig:
+                            text = None       # 与上一帧完全相同：跳过（不重复花算力）
+                        else:
+                            prev_sig = sig
+                            tries += 1
+                            _maybe_dump_frame(img, mode)
+                            text = decode_qr(img, mode)
                     finally:
                         try:
                             img.close()
@@ -1378,6 +1430,7 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
             frame_iter.close()
         except Exception:
             pass
+    _ZXING['tries'] = _ZXING.get('tries', 0) + tries
 
 
 def _parallel_worker(recv_conn, send_conn):
@@ -1493,7 +1546,7 @@ class _ParallelDecoder(object):
                 pass
 
 
-def decode_frames_parallel(make_iter, rb, progress_cb, bail_after=24):
+def decode_frames_parallel(make_iter, rb, progress_cb, bail_after=12):
     """并行解码：主进程取帧，多个 fork 子进程并行识别。
 
     帧之间互相独立（协议按序号重组），乱序返回不影响正确性。
@@ -1893,7 +1946,7 @@ class RootWidget(BoxLayout):
                     Clock.schedule_once(lambda dt: self._set_status(
                         '并行解码不可用，回退单线程…', CLR_SUB))
             if not used_parallel:
-                decode_frames_sequential(make_iter, rb, progress, bail_after=24)
+                decode_frames_sequential(make_iter, rb, progress, bail_after=12)
 
             # 二遍重扫：zbar 对 QR v20+ 密集码几乎读不出（PC 用 zxing 才正常），
             # 这里改用 ZXing(Java) 在主进程重扫一遍；JNI 只在主进程可用。
@@ -1903,11 +1956,19 @@ class RootWidget(BoxLayout):
                 rb2 = Rebuilder()
                 self._rb = rb2
                 self._set_phase('ZXing 重扫')
+                _DUMP['dir'] = _debug_dir()
+                _DUMP['n'] = 0
+                _DUMP['stats'] = []
                 try:
-                    # 视频里同一张二维码会连续出现多帧，隔帧扫即可（快一倍）
-                    step = 1 if ext == '.gif' else 2
-                    decode_frames_sequential(make_iter, rb2, progress,
-                                             mode='zxing', frame_step=step)
+                    # 录屏里同一张二维码会连播十几帧：跳帧 + 连续重复帧去重，
+                    # 算力集中在「不同的码」上（v3.0 起 MMR 也只取采样帧）
+                    step = 1 if ext == '.gif' else 3
+                    if ext == '.gif':
+                        make_iter2 = make_iter
+                    else:
+                        make_iter2 = lambda: iter_video_frames(path, step)
+                    decode_frames_sequential(make_iter2, rb2, progress,
+                                             mode='zxing', dedupe=True)
                 except Exception:
                     import traceback
                     traceback.print_exc()
@@ -1944,12 +2005,17 @@ class RootWidget(BoxLayout):
                  '源文件: %s' % path,
                  'v2=%s 进度=%s 识别帧=%s' % (getattr(rb, 'v2', None),
                                           rb.progress(), getattr(rb, 'frames', 0)),
-                 'ZXing: off=%s via=%s ok=%s 未找到=%s 其他异常=%s 兜底=%s' % (
+                 'ZXing: off=%s via=%s ok=%s 未找到=%s 其他异常=%s 兜底=%s 尝试=%s' % (
                      _BRIDGE.get('off'), _BRIDGE.get('via'),
                      _ZXING.get('ok'), _ZXING.get('nf'),
-                     _ZXING.get('other'), _PYZX.get('state'))]
+                     _ZXING.get('other'), _PYZX.get('state'),
+                     _ZXING.get('tries'))]
         if _BRIDGE.get('warm'):
             lines.append('  预热(UI线程): %s' % _BRIDGE['warm'])
+        for s in (_DUMP.get('stats') or []):
+            lines.append('  抽样帧: %s' % s)
+        if _DUMP.get('dir'):
+            lines.append('  抽样帧目录: %s' % _DUMP['dir'])
         for k, v in (_BRIDGE.get('errs') or {}).items():
             lines.append('  加载失败[%s]: %s' % (k, v))
         for e in (_ZXING.get('errs') or []):
