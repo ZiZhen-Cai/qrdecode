@@ -17,6 +17,17 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Syntax check (main.py)
+        run: |
+          python - <<'PY'
+          import ast
+          import io
+          src = io.open('main.py', encoding='utf-8').read()
+          ast.parse(src)
+          print('main.py syntax OK, bytes=%d lines=%d' % (len(src.encode('utf-8')),
+                                                         src.count(chr(10)) + 1))
+          PY
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
