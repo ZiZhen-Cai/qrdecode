@@ -36,8 +36,9 @@ public class QrBridge {
     private static Method getTextMethod;
     private static Object hints;
 
-    private volatile String lastError = "";
-    private volatile String lastMode = "";
+    // static：upscale2() 等静态辅助方法也要写诊断信息
+    private static volatile String lastError = "";
+    private static volatile String lastMode = "";
 
     public String getLastError() {
         return lastError;
