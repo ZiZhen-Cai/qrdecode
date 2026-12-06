@@ -1,44 +1,83 @@
 package org.getfile;
 
-import com.google.zxing.BinaryBitmap;
-import com.google.zxing.DecodeHintType;
-import com.google.zxing.LuminanceSource;
-import com.google.zxing.PlanarYUVLuminanceSource;
-import com.google.zxing.Result;
-import com.google.zxing.common.HybridBinarizer;
-import com.google.zxing.qrcode.QRCodeReader;
-
 import java.io.File;
 import java.io.FileInputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.EnumMap;
 import java.util.Map;
 
 /**
- * ZXing 解码桥。
+ * ZXing 解码桥（反射实现，编译期不依赖 zxing jar）。
  *
- * Android 上 pyjnius 的 FindClass 用的是线程默认类加载器，看不到 app dex 里的类，
- * 直接 autoclass("com.google.zxing...") 会 ClassNotFoundException。
- * 这里把 zxing 的类解析全部放在 Java 内完成，Python 只调用本类。
+ * 背景：pyjnius 在 Android 上只认 p4a 一起编译的类（add_jars 打进独立 dex 的类看不到），
+ * 所以本类必须放在 android.add_src 的源码目录里。
+ * 类内再用反射找 zxing —— 这里 Class.forName 走的是本类自己的 ClassLoader（app loader），
+ * 能找到 dex 里的 zxing。
  */
 public class QrBridge {
-    private final QRCodeReader reader = new QRCodeReader();
-    private final Map<DecodeHintType, Object> hints;
+    private static volatile boolean inited = false;
+    private static Throwable initErr = null;
+    private static Constructor<?> srcCtor;
+    private static Constructor<?> hbCtor;
+    private static Constructor<?> bmpCtor;
+    private static Class<?> qrReaderCls;
+    private static Method decodeMethod;
+    private static Method getTextMethod;
+    private static Object hints;
+
     private volatile String lastError = "";
 
-    public QrBridge() {
-        hints = new EnumMap<DecodeHintType, Object>(DecodeHintType.class);
-        hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
-        hints.put(DecodeHintType.ALSO_INVERTED, Boolean.TRUE);
+    private static synchronized void init() throws Throwable {
+        if (inited) {
+            return;
+        }
+        if (initErr != null) {
+            throw initErr;
+        }
+        try {
+            Class<?> src = Class.forName("com.google.zxing.PlanarYUVLuminanceSource");
+            srcCtor = src.getConstructor(byte[].class, int.class, int.class, int.class,
+                    int.class, int.class, int.class, boolean.class);
+
+            Class<?> lum = Class.forName("com.google.zxing.LuminanceSource");
+            Class<?> hb = Class.forName("com.google.zxing.common.HybridBinarizer");
+            hbCtor = hb.getConstructor(lum);
+
+            Class<?> bin = Class.forName("com.google.zxing.Binarizer");
+            Class<?> bmp = Class.forName("com.google.zxing.BinaryBitmap");
+            bmpCtor = bmp.getConstructor(bin);
+
+            qrReaderCls = Class.forName("com.google.zxing.qrcode.QRCodeReader");
+
+            Class<?> dht = Class.forName("com.google.zxing.DecodeHintType");
+            Map<Object, Object> m = new EnumMap(dht);
+            m.put(dht.getField("TRY_HARDER").get(null), Boolean.TRUE);
+            try {
+                m.put(dht.getField("ALSO_INVERTED").get(null), Boolean.TRUE);
+            } catch (Throwable ignored) {
+            }
+            hints = m;
+
+            decodeMethod = qrReaderCls.getMethod("decode", bmp, Map.class);
+            getTextMethod = Class.forName("com.google.zxing.Result").getMethod("getText");
+            inited = true;
+        } catch (Throwable t) {
+            initErr = t;
+            throw t;
+        }
     }
 
     public String getLastError() {
         return lastError;
     }
 
-    /** 灰度字节（Y 平面，长度 w*h）直接解码，返回文本或 null。 */
+    /** 灰度字节（Y 平面，长度 w*h）直接解码。 */
     public String decode(byte[] gray, int w, int h) {
         if (gray == null || w <= 0 || h <= 0 || gray.length < w * h) {
-            lastError = "bad buffer";
+            lastError = "bad buffer len=" + (gray == null ? -1 : gray.length)
+                    + " need=" + (w * h);
             return null;
         }
         return run(gray, w, h);
@@ -80,16 +119,29 @@ public class QrBridge {
 
     private String run(byte[] gray, int w, int h) {
         try {
-            LuminanceSource src = new PlanarYUVLuminanceSource(gray, w, h, 0, 0, w, h, false);
-            BinaryBitmap bmp = new BinaryBitmap(new HybridBinarizer(src));
-            Result r = reader.decode(bmp, hints);
-            return r == null ? null : r.getText();
-        } catch (com.google.zxing.NotFoundException e) {
-            lastError = "notfound";
+            init();
+            Object src = srcCtor.newInstance(gray, w, h, 0, 0, w, h, Boolean.FALSE);
+            Object hb = hbCtor.newInstance(src);
+            Object bmp = bmpCtor.newInstance(hb);
+            Object reader = qrReaderCls.getConstructor().newInstance();
+            Object res = decodeMethod.invoke(reader, bmp, hints);
+            if (res == null) {
+                lastError = "null result";
+                return null;
+            }
+            Object text = getTextMethod.invoke(res);
+            return text == null ? null : text.toString();
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            String name = cause == null ? "?" : cause.getClass().getSimpleName();
+            if ("NotFoundException".equals(name)) {
+                lastError = "notfound";
+            } else {
+                lastError = name + ": " + (cause == null ? "" : cause.getMessage());
+            }
             return null;
-        } catch (Exception e) {
-            String msg = e.getMessage();
-            lastError = e.getClass().getSimpleName() + (msg == null ? "" : ": " + msg);
+        } catch (Throwable t) {
+            lastError = t.getClass().getSimpleName() + ": " + t.getMessage();
             return null;
         }
     }
