@@ -7,7 +7,7 @@ source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,gif,otf,ttf
 source.include_patterns = assets/*,images/*.png
 
-version = 2.7
+version = 2.8
 
 # 依赖：kivy 界面 + pillow 读 GIF + zbarlight(zbar) 解码二维码 + plyer 选文件/分享
 requirements = python3,kivy,pillow,zbarlight,plyer
@@ -24,8 +24,9 @@ android.archs = arm64-v8a
 
 # ZXing core（纯 Java，无原生库）：zbar 读不出的高版本密集二维码由它兜底
 android.gradle_dependencies = com.google.zxing:core:3.5.3
-# QrBridge：Java 侧解码桥（CI 里用 javac 现编，见 qrbridge/QrBridge.java）
-android.add_jars = qrbridge.jar
+# QrBridge：Java 侧解码桥。必须用 add_src 交给 p4a 一起编译——
+# 用 add_jars 打进独立 dex 时，pyjnius 的 autoclass 看不到这些类（真机实测 ClassNotFound）
+android.add_src = java/
 
 # 打包优化
 android.accept_sdk_license = True

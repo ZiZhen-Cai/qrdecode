@@ -78,20 +78,6 @@ jobs:
               print("buildozer patch skipped")
           PY
 
-      - name: Build QR bridge jar (javac + zxing core)
-        run: |
-          curl -fsSL -o qrbridge/core.jar \
-            https://maven.aliyun.com/repository/public/com/google/zxing/core/3.5.3/core-3.5.3.jar \
-            || curl -fsSL -o qrbridge/core.jar \
-            https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar
-          mkdir -p qrbridge/classes
-          javac --release 8 -encoding UTF-8 -cp qrbridge/core.jar \
-            -d qrbridge/classes qrbridge/QrBridge.java \
-            || javac -source 8 -target 8 -encoding UTF-8 -cp qrbridge/core.jar \
-            -d qrbridge/classes qrbridge/QrBridge.java
-          (cd qrbridge/classes && jar cf ../../qrbridge.jar .)
-          ls -l qrbridge.jar
-
       - name: Build APK
         run: |
           export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
