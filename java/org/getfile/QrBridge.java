@@ -9,24 +9,20 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 
-import com.google.android.gms.tasks.Task;
-import com.google.android.gms.tasks.Tasks;
-import com.google.mlkit.vision.barcode.BarcodeScanner;
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions;
-import com.google.mlkit.vision.barcode.BarcodeScanning;
-import com.google.mlkit.vision.barcode.common.Barcode;
-import com.google.mlkit.vision.common.InputImage;
-
 /**
  * 二维码解码桥（Java 侧）。
  *
- * 两个解码器，按可用性择优：
+ * 解码器按可用性择优：
  *   1) ML Kit（com.google.mlkit:barcode-scanning，Google 工业级实现）—— 主力。
  *      v30+ 高密度码在 ~4.8px/模块 时，zxing-java 的采样误差会让格式信息解不出来
  *      （真机 2.9 实测：3012 帧里 FormatException/ChecksumException 4710 次、只认出 21 帧，
  *      而同一视频 PC 的 zxing-cpp 命中 87%），ML Kit 没有这个问题，且更快。
- *   2) zxing core（反射调用，编译期不依赖 jar）—— ML Kit 不可用时的兜底，
- *      原尺寸失败后再试 2x 最近邻放大（放大能减半 GridSampler 的亚像素误差）。
+ *   2) zxing core —— ML Kit 不可用时的兜底，原尺寸失败后再试 2x 最近邻放大
+ *      （放大能减半 GridSampler 的亚像素误差）。
+ *
+ * 【为什么全部用反射】p4a 编译 android.add_src 的 Java 源码时，classpath 里**没有**
+ * android.gradle_dependencies 的 jar（v3.0 首次带 import 编译 → CI 构建失败），
+ * 所以 ML Kit 与 zxing 都只能反射调用，编译期零依赖。
  *
  * pyjnius 只能调用 p4a 一起编译的类（android.add_src），所以本类必须放在 java/ 源码目录。
  */
@@ -42,9 +38,14 @@ public class QrBridge {
     private static Method getTextMethod;
     private static Object hints;
 
-    // ---------- ML Kit ----------
+    // ---------- ML Kit（反射） ----------
     private static volatile boolean mlInited = false;
-    private static BarcodeScanner mlScanner = null;
+    private static Object mlScanner = null;        // BarcodeScanner 实例
+    private static Method mlProcess;               // BarcodeScanner.process(InputImage)
+    private static Method mlFromByteArray;         // InputImage.fromByteArray(byte[],int,int,int,int)
+    private static Method mlGetRawText;            // Barcode.getRawText()
+    private static Method mlAwait;                 // Tasks.await(Task)
+    private static int mlFmtNv21 = 17;             // InputImage.IMAGE_FORMAT_NV21
     private static Throwable mlErr = null;
 
     private volatile String lastError = "";
@@ -105,13 +106,32 @@ public class QrBridge {
         }
         mlInited = true;     // 只尝试一次（失败也不再重试，避免每帧都抛）
         try {
-            BarcodeScannerOptions opts = new BarcodeScannerOptions.Builder()
-                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                    .build();
-            mlScanner = BarcodeScanning.getClient(opts);
+            Class<?> scanning = Class.forName("com.google.mlkit.vision.barcode.BarcodeScanning");
+            Class<?> scannerCls = Class.forName("com.google.mlkit.vision.barcode.BarcodeScanner");
+            Class<?> barcode = Class.forName("com.google.mlkit.vision.barcode.common.Barcode");
+            Class<?> optsCls = Class.forName("com.google.mlkit.vision.barcode.BarcodeScannerOptions");
+            Class<?> builderCls = Class
+                    .forName("com.google.mlkit.vision.barcode.BarcodeScannerOptions$Builder");
+            Class<?> inputImage = Class.forName("com.google.mlkit.vision.common.InputImage");
+            Class<?> taskCls = Class.forName("com.google.android.gms.tasks.Task");
+
+            Object builder = builderCls.getConstructor().newInstance();
+            int qrFormat = barcode.getField("FORMAT_QR_CODE").getInt(null);
+            builderCls.getMethod("setBarcodeFormats", int[].class)
+                    .invoke(builder, (Object) new int[] {qrFormat});
+            Object opts = builderCls.getMethod("build").invoke(builder);
+
+            mlScanner = scanning.getMethod("getClient", optsCls).invoke(null, opts);
+            mlProcess = scannerCls.getMethod("process", inputImage);
+            mlFromByteArray = inputImage.getMethod("fromByteArray", byte[].class,
+                    int.class, int.class, int.class, int.class);
+            mlGetRawText = barcode.getMethod("getRawText");
+            mlAwait = Class.forName("com.google.android.gms.tasks.Tasks")
+                    .getMethod("await", taskCls);
+            mlFmtNv21 = inputImage.getField("IMAGE_FORMAT_NV21").getInt(null);
         } catch (Throwable t) {
-            mlErr = t;
             mlScanner = null;
+            mlErr = t;
         }
     }
 
@@ -128,12 +148,8 @@ public class QrBridge {
         } catch (Throwable t) {
             zx = "fail:" + t.getClass().getSimpleName();
         }
-        try {
-            initML();
-            ml = (mlScanner != null) ? "ok" : ("fail:" + oneLine(mlErr));
-        } catch (Throwable t) {
-            ml = "fail:" + oneLine(t);
-        }
+        initML();
+        ml = (mlScanner != null) ? "ok" : ("fail:" + oneLine(mlErr));
         String detail = "zxing=" + zx + " mlkit=" + ml;
         return (zx.startsWith("ok") || ml.startsWith("ok")) ? ("ok: " + detail)
                 : ("fail: " + detail);
@@ -143,8 +159,10 @@ public class QrBridge {
         if (t == null) {
             return "null";
         }
-        String s = t.getClass().getSimpleName();
-        String m = t.getMessage();
+        Throwable c = (t instanceof InvocationTargetException && t.getCause() != null)
+                ? t.getCause() : t;
+        String s = c.getClass().getSimpleName();
+        String m = c.getMessage();
         if (m != null && m.length() > 0) {
             s += ": " + m;
         }
@@ -234,21 +252,21 @@ public class QrBridge {
             // NV21 = Y 平面 + 半尺寸 VU；QR 只用亮度，色度填 0 即可
             byte[] nv21 = new byte[ySize + ySize / 2];
             System.arraycopy(gray, 0, nv21, 0, ySize);
-            InputImage img = InputImage.fromByteArray(
-                    nv21, w, h, 0, InputImage.IMAGE_FORMAT_NV21);
-            Task<List<Barcode>> task = mlScanner.process(img);
-            List<Barcode> list = Tasks.await(task);
-            if (list == null || list.isEmpty()) {
-                lastError = "notfound";
+            Object img = mlFromByteArray.invoke(null, nv21, w, h, 0, mlFmtNv21);
+            Object task = mlProcess.invoke(mlScanner, img);
+            Object res = mlAwait.invoke(null, task);
+            if (!(res instanceof List)) {
+                lastError = "ml: bad result";
                 return null;
             }
-            for (Barcode b : list) {
-                String s = b.getRawText();
-                if (s != null && s.length() > 0) {
-                    return s;
+            List<?> list = (List<?>) res;
+            for (int i = 0; i < list.size(); i++) {
+                Object t = mlGetRawText.invoke(list.get(i));
+                if (t instanceof String && ((String) t).length() > 0) {
+                    return (String) t;
                 }
             }
-            lastError = "empty";
+            lastError = "notfound";
             return null;
         } catch (Throwable e) {
             lastError = "ml: " + oneLine(e);
