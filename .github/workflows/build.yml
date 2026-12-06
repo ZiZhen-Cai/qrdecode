@@ -81,7 +81,32 @@ jobs:
       - name: Build APK
         run: |
           export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-          buildozer android debug
+          set -o pipefail
+          buildozer android debug 2>&1 | tee /tmp/build.log
+
+      - name: Show build errors as annotations
+        if: failure()
+        run: |
+          LOG=/tmp/build.log
+          if [ ! -f "$LOG" ]; then
+            echo "::error::build.log missing"
+            exit 0
+          fi
+          echo "--- grep error/fail lines ---"
+          grep -n -i -E "error:|FAILURE:|FAILED|Exception in thread|Caused by|ninja:|javac|What went wrong" "$LOG" \
+            | tail -25 | sed 's/\r//' | while IFS= read -r l; do echo "::error::${l:0:900}"; done
+          echo "--- last 20 lines ---"
+          tail -20 "$LOG" | sed 's/\r//' | while IFS= read -r l; do echo "::error::${l:0:900}"; done
+          echo "--- log size ---"
+          wc -l "$LOG"
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
+          if-no-files-found: ignore
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
