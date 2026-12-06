@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# v3.0: 解码器换 ML Kit（v33 密集码 zxing-java 解不出）+ 跳帧/去重提速
+# v2.10: 解码器换 ML Kit（v33 密集码 zxing-java 解不出）+ 取帧/解码流水线提速
 """
 安卓二维码文件解析器（Kivy）
 
@@ -1100,8 +1100,8 @@ def _zxing_try(pil_img, scale):
             except Exception as e2:
                 _zx_note(e)
                 _zx_note(e2)
-    else:
-        _qr_bridge()      # 触发一次诊断记录
+        return None          # 桥可用时不再叠纯 pyjnius 解码（省一半开销）
+    _qr_bridge()             # 触发一次诊断记录
     return _pyzx_try(data, w, h)
 
 
@@ -1140,13 +1140,16 @@ def decode_qr(pil_img, mode='auto'):
     t = _zxing_scan(pil_img)
     if t:
         return t
-    if _BRIDGE.get('obj') is None and _PYZX.get('state') != 'ok':
-        return None       # 两条 ZXing 路径都不可用，别做无用的放大重试
-    # 原尺寸读不出（模块只有 2~3px）时放大再试一次
+    if _BRIDGE.get('obj') is not None:
+        # Java 桥内部已经做过 ML Kit / zxing 1x / 2x 多档尝试，
+        # Python 侧再叠加放大与裁切只会成倍拖慢（v2.10 前的 1.1 帧/秒主因）
+        return None
+    if _PYZX.get('state') != 'ok':
+        return None
+    # 桥不可用（预热失败）时的最后一档：放大 + 裁中心重试
     t = _zxing_try(pil_img, 1.5)
     if t:
         return t
-    # 二维码只占画面一部分时（录屏常见）：裁中心 70% 再放大 2 倍
     return _zxing_crop_try(pil_img)
 
 
@@ -1165,8 +1168,8 @@ def _payload_to_image(payload):
     img = Image.open(io.BytesIO(obj))
     # JPEG 走 draft 降采样解码：解码器直接输出灰度（L），并按 1/2^k 档把长边
     # 缩到 <= _MAX_SIDE（PIL 的 DCT 缩放档为 1/1、1/2、1/4、1/8，请求尺寸
-    # 必须 <= 源尺寸/2^k 才命中对应档），比「全解码 → resize → convert(L)」
-    # 快 2~4 倍；其它格式会忽略 draft。
+    # 必须 <= 源尺寸/2^k 才命中对应档），比「全解码 → resize(L)」快 2~4 倍；
+    # 其它格式会忽略 draft。
     try:
         w, h = img.size
         k = 0
@@ -1400,26 +1403,23 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
                     try:
                         sig = None
                         if dedupe:
-                            try:
-                                sig = img.resize((16, 16)).tobytes()
-                            except Exception:
-                                sig = None
-                        if dedupe and sig is not None and sig == prev_sig:
-                            text = None       # 与上一帧完全相同：跳过（不重复花算力）
+                            sig = _frame_sig(img)
+                        if dedupe and _sig_close(sig, prev_sig):
+                            pass
                         else:
                             prev_sig = sig
                             tries += 1
                             _maybe_dump_frame(img, mode)
                             text = decode_qr(img, mode)
+                            if text:
+                                rb.feed(text)
                     finally:
                         try:
                             img.close()
                         except Exception:
                             pass
                 except Exception:
-                    text = None
-                if text:
-                    rb.feed(text)
+                    pass
             processed += 1
             if progress_cb:
                 progress_cb(idx, total)
@@ -1431,6 +1431,109 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
         except Exception:
             pass
     _ZXING['tries'] = _ZXING.get('tries', 0) + tries
+
+
+def _frame_sig(img):
+    """16x16 灰度指纹：判「这张码是不是刚解过」（录屏里同一张码会连播十几帧）。"""
+    try:
+        sm = img.resize((16, 16))
+        if sm.mode != 'L':
+            sm = sm.convert('L')
+        return sm.tobytes()
+    except Exception:
+        return None
+
+
+def _sig_close(a, b, tol=8):
+    """指纹足够接近就算同一帧（JPEG 重编码会让逐字节相同的判重永远失效）。"""
+    if a is None or b is None or len(a) != len(b) or not a:
+        return False
+    total = 0
+    limit = tol * len(a)
+    for x, y in zip(a, b):
+        total += abs(x - y)
+        if total > limit:
+            return False
+    return True
+
+
+def decode_frames_pipelined(make_iter, rb, progress_cb, mode='zxing', dedupe=True):
+    """取帧线程 + 解码线程并行（流水线）。
+
+    取帧走 JNI（MediaMetadataRetriever，CPU 不算忙但耗时），解码走 native（ML Kit），
+    两者错开跑能让两个核同时干活 —— 单线程时 CPU 只有 6%（0.5/8 核），太浪费。
+    同一张码连播多帧时按指纹跳过，省掉 60%+ 的无用解码。
+    """
+    import queue
+    q = queue.Queue(maxsize=8)
+    end = object()
+    stop = {'v': False}
+
+    def _producer():
+        gen = None
+        try:
+            gen = make_iter()
+            for item in gen:
+                if stop['v']:
+                    break
+                q.put(item)
+        except Exception:
+            pass
+        finally:
+            try:
+                if gen is not None:
+                    gen.close()
+            except Exception:
+                pass
+            q.put(end)
+
+    th = threading.Thread(target=_producer)
+    th.daemon = True
+    th.start()
+    tries = 0
+    skipped = 0
+    prev = None
+    try:
+        while True:
+            item = q.get()
+            if item is end:
+                break
+            idx, total, payload = item
+            if rb.is_done():
+                break
+            text = None
+            if payload is not None:
+                try:
+                    img = _payload_to_image(payload)
+                    try:
+                        sig = _frame_sig(img) if dedupe else None
+                        if dedupe and _sig_close(sig, prev):
+                            skipped += 1
+                        else:
+                            prev = sig
+                            tries += 1
+                            _maybe_dump_frame(img, mode)
+                            text = decode_qr(img, mode)
+                    finally:
+                        try:
+                            img.close()
+                        except Exception:
+                            pass
+                except Exception:
+                    text = None
+            if text:
+                rb.feed(text)
+            if progress_cb:
+                progress_cb(idx, total)
+    finally:
+        stop['v'] = True
+        try:                      # 唤醒可能阻塞在 put() 的取帧线程，让它释放 MMR
+            while True:
+                q.get_nowait()
+        except Exception:
+            pass
+        _ZXING['tries'] = _ZXING.get('tries', 0) + tries
+        _ZXING['skipped'] = _ZXING.get('skipped', 0) + skipped
 
 
 def _parallel_worker(recv_conn, send_conn):
@@ -1960,15 +2063,15 @@ class RootWidget(BoxLayout):
                 _DUMP['n'] = 0
                 _DUMP['stats'] = []
                 try:
-                    # 录屏里同一张二维码会连播十几帧：跳帧 + 连续重复帧去重，
-                    # 算力集中在「不同的码」上（v3.0 起 MMR 也只取采样帧）
-                    step = 1 if ext == '.gif' else 3
+                    # 录屏里同一张二维码会连播十几帧：跳帧 + 指纹判重，
+                    # 算力集中在「不同的码」上；视频走取帧/解码流水线（两核并行）
                     if ext == '.gif':
-                        make_iter2 = make_iter
+                        decode_frames_sequential(make_iter, rb2, progress,
+                                                 mode='zxing', dedupe=True)
                     else:
-                        make_iter2 = lambda: iter_video_frames(path, step)
-                    decode_frames_sequential(make_iter2, rb2, progress,
-                                             mode='zxing', dedupe=True)
+                        decode_frames_pipelined(
+                            lambda: iter_video_frames(path, 4),
+                            rb2, progress, mode='zxing')
                 except Exception:
                     import traceback
                     traceback.print_exc()
@@ -2016,6 +2119,13 @@ class RootWidget(BoxLayout):
             lines.append('  抽样帧: %s' % s)
         if _DUMP.get('dir'):
             lines.append('  抽样帧目录: %s' % _DUMP['dir'])
+        lines.append('  跳过重复帧: %s' % _ZXING.get('skipped'))
+        try:
+            b = _BRIDGE.get('obj')
+            if b is not None:
+                lines.append('  解码器统计: %s' % b.getStats())
+        except Exception:
+            pass
         for k, v in (_BRIDGE.get('errs') or {}).items():
             lines.append('  加载失败[%s]: %s' % (k, v))
         for e in (_ZXING.get('errs') or []):
