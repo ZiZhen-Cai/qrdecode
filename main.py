@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# v2.10: 解码器换 ML Kit（v33 密集码 zxing-java 解不出）+ 取帧/解码流水线提速
+# v2.11: 修好 ML Kit 反射初始化（v2.10 实际没启用）+ 关闭过度判重 + 提速
 """
 安卓二维码文件解析器（Kivy）
 
@@ -868,7 +868,7 @@ def _jni_warmup():
     try:
         obj = autoclass(_BRIDGE_CLS)()
         st = str(obj.selfTest())
-        notes.append('桥:%s' % _short(st, 80))
+        notes.append('桥:%s' % _short(st, 240))
         if st.startswith('ok'):
             _BRIDGE['obj'] = obj
             _BRIDGE['via'] = 'ui'
@@ -1020,19 +1020,21 @@ def _zx_note(e, kind='other'):
 
 
 def _zxing_status():
-    """一行状态：优先显示桥/兜底的实际可用性（界面与日志共用）。"""
+    """一行状态：优先显示解码器实际可用性（界面与日志共用）。"""
+    warm = str(_BRIDGE.get('warm') or '')
     if _BRIDGE.get('obj') is not None:
-        errs = _ZXING.get('errs')
-        if errs:
-            return 'ZXing异常(%s)' % _short(errs[-1], 34)
+        if 'mlkit=ok' in warm:
+            return 'ML Kit正常(未识别%d帧)' % _ZXING.get('nf', 0)
+        if warm:
+            return 'ML Kit不可用，仅 zxing 兜底(识别率低)'
         return 'ZXing正常(未识别%d帧)' % _ZXING.get('nf', 0)
     if _PYZX.get('state') == 'ok':
         return 'ZXing正常(pyjnius兜底)'
-    if _BRIDGE.get('warm'):
-        return 'ZXing不可用(%s)' % _short(_BRIDGE['warm'], 70)
+    if warm:
+        return '解码器不可用(%s)' % _short(warm, 70)
     if _BRIDGE.get('off'):
-        return 'ZXing不可用(%s)' % _short(_ZXING.get('load_err', ''), 50)
-    return 'ZXing预热中…'
+        return '解码器不可用(%s)' % _short(_ZXING.get('load_err', ''), 50)
+    return '解码器预热中…'
 
 
 def _debug_log(lines):
@@ -1126,7 +1128,7 @@ def decode_qr(pil_img, mode='auto'):
     """识别一帧二维码。
 
     mode='auto'：zbar 降采样 → zbar 原图 → ZXing 兜底（worker 内跳过 ZXing）
-    mode='zxing'：直接用 ZXing（二遍重扫用，主进程）
+    mode='zxing'：直接用 ZXing/ML Kit（二遍重扫用，主进程）
     """
     if mode != 'zxing':
         t = _zbar_scan(pil_img, _MAX_SIDE)
@@ -1340,7 +1342,7 @@ def iter_video_frames(path, step=1):
 
 # ==================== 解码驱动（单线程 / 并行） ====================
 
-# 失败排查用：把 ZXing 重扫阶段的头几帧原样落盘（PNG），方便离线比对画质
+# 失败排查用：把重扫阶段的头几帧原样落盘（PNG），方便离线比对画质
 _DUMP = {'dir': None, 'n': 0, 'stats': []}
 
 
@@ -1358,7 +1360,7 @@ def _debug_dir():
 
 
 def _maybe_dump_frame(img, mode):
-    """二遍重扫的前 3 帧：存 PNG + 记录尺寸/极值/均值（诊断画质用）。"""
+    """重扫阶段的前 3 帧：存 PNG + 记录尺寸/极值/均值（诊断画质用）。"""
     if mode != 'zxing' or not _DUMP.get('dir') or _DUMP['n'] >= 3:
         return
     try:
@@ -1381,7 +1383,7 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
     mode='zxing'   二遍重扫用（v2 密集码 zbar 读不出时）
     bail_after     前 N 帧一帧都没识别出来就提前放弃本次扫描（省时间，
                    交给 ZXing 二遍重扫），默认 None=不提前结束
-    dedupe         连续重复帧只解一次（录屏里同一张码会连播十几帧，省 80% 算力）
+    dedupe         连续重复帧只解一次（GIF 循环播放时有用）
     """
     frame_iter = make_iter()
     processed = 0
@@ -1434,7 +1436,7 @@ def decode_frames_sequential(make_iter, rb, progress_cb, mode='auto',
 
 
 def _frame_sig(img):
-    """16x16 灰度指纹：判「这张码是不是刚解过」（录屏里同一张码会连播十几帧）。"""
+    """16x16 灰度指纹：判「这张码是不是刚解过」（仅 GIF 用）。"""
     try:
         sm = img.resize((16, 16))
         if sm.mode != 'L':
@@ -1457,12 +1459,11 @@ def _sig_close(a, b, tol=8):
     return True
 
 
-def decode_frames_pipelined(make_iter, rb, progress_cb, mode='zxing', dedupe=True):
+def decode_frames_pipelined(make_iter, rb, progress_cb, mode='zxing', dedupe=False):
     """取帧线程 + 解码线程并行（流水线）。
 
-    取帧走 JNI（MediaMetadataRetriever，CPU 不算忙但耗时），解码走 native（ML Kit），
-    两者错开跑能让两个核同时干活 —— 单线程时 CPU 只有 6%（0.5/8 核），太浪费。
-    同一张码连播多帧时按指纹跳过，省掉 60%+ 的无用解码。
+    取帧走 JNI（MediaMetadataRetriever + JPEG 压缩），解码走 native（ML Kit），
+    两者错开跑能让两个核同时干活 —— 单线程时 CPU 只有 5%（0.4/8 核），太浪费。
     """
     import queue
     q = queue.Queue(maxsize=8)
@@ -1854,7 +1855,7 @@ class RootWidget(BoxLayout):
         self._busy = False
         self._prog = (0, 0)          # (已处理帧, 总帧)
         self._rb = None              # 当前 Rebuilder（读识别帧数用于诊断）
-        self._phase = ''             # 当前扫描阶段（第二遍重扫时显示，避免"卡住"错觉）
+        self._phase = ''             # 当前扫描阶段（二遍重扫时显示，避免"卡住"错觉）
         self._t_start = 0.0
         self._last_beat = 0.0        # 最近一次帧进展时间
         self._max_gap = 0.0          # 相邻帧最大间隔（锁屏被冻结的证据）
@@ -2052,26 +2053,26 @@ class RootWidget(BoxLayout):
                 decode_frames_sequential(make_iter, rb, progress, bail_after=12)
 
             # 二遍重扫：zbar 对 QR v20+ 密集码几乎读不出（PC 用 zxing 才正常），
-            # 这里改用 ZXing(Java) 在主进程重扫一遍；JNI 只在主进程可用。
+            # 这里改用 ML Kit 重扫一遍；JNI 只在主进程可用。
             if not rb.is_done():
                 Clock.schedule_once(lambda dt: self._set_status(
-                    '常规识别不足，改用 ZXing 重扫…', CLR_SUB))
+                    '常规识别不足，改用 ML Kit 重扫…', CLR_SUB))
                 rb2 = Rebuilder()
                 self._rb = rb2
-                self._set_phase('ZXing 重扫')
+                self._set_phase('ML Kit 重扫')
                 _DUMP['dir'] = _debug_dir()
                 _DUMP['n'] = 0
                 _DUMP['stats'] = []
                 try:
-                    # 录屏里同一张二维码会连播十几帧：跳帧 + 指纹判重，
-                    # 算力集中在「不同的码」上；视频走取帧/解码流水线（两核并行）
+                    # 录屏里同一张二维码会连播十几帧：跳帧抽样，算力集中在「不同的码」上；
+                    # 视频走取帧/解码流水线（取帧线程 + 解码线程，两核并行）
                     if ext == '.gif':
                         decode_frames_sequential(make_iter, rb2, progress,
-                                                 mode='zxing', dedupe=True)
+                                                 mode='zxing', dedupe=False)
                     else:
                         decode_frames_pipelined(
-                            lambda: iter_video_frames(path, 4),
-                            rb2, progress, mode='zxing')
+                            lambda: iter_video_frames(path, 5),
+                            rb2, progress, mode='zxing', dedupe=False)
                 except Exception:
                     import traceback
                     traceback.print_exc()
@@ -2136,7 +2137,7 @@ class RootWidget(BoxLayout):
         """启动后立刻在 Android UI 线程预热 JNI（类解析 + 解码桥）。
 
         这样即使预热失败，界面也能第一时间显示原因，而不是跑了半天才报
-        「ZXing不可用」。预热必须在真 Java 线程里做，原因见 _jni_warmup() 注释。
+        「解码器不可用」。预热必须在真 Java 线程里做，原因见 _jni_warmup() 注释。
         """
         def _job():
             try:
@@ -2198,7 +2199,7 @@ class RootWidget(BoxLayout):
         phase = ('（%s）' % self._phase) if self._phase else ''
         text = '解码中%s… 帧 %s / %s%s\n%s' % (phase, i, n, rate, line2)
         extra = [x for x in (self._keep_note, self._wl_note) if x]
-        if self._phase:                     # 二遍重扫时把 ZXing 诊断也带上
+        if self._phase:                     # 重扫时把解码器诊断也带上
             extra.append(_zxing_status())
         if extra:
             text += '\n' + ' ｜ '.join(extra)
