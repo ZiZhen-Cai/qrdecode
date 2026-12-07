@@ -7,7 +7,7 @@ source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,gif,otf,ttf
 source.include_patterns = assets/*,images/*.png
 
-version = 2.10
+version = 2.11
 
 # 依赖：kivy 界面 + pillow 读 GIF + zbarlight(zbar) 解码二维码 + plyer 选文件/分享
 requirements = python3,kivy,pillow,zbarlight,plyer
@@ -23,7 +23,7 @@ android.minapi = 21
 android.archs = arm64-v8a
 
 # 解码器依赖：
-#   com.google.mlkit:barcode-scanning —— ML Kit（主力；zxing-java 读不出 v33 密集码，真机实测）
+#   com.google.mlkit:barcode-scanning —— ML Kit（主力）
 #   com.google.zxing:core             —— 兜底（ML Kit 不可用时）
 # 两者都由 QrBridge 反射调用（p4a 编译 add_src 时没有 gradle 依赖的 classpath）
 android.enable_androidx = True
