@@ -17,6 +17,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # main.py 在仓库里仍是 v2.11（90KB 不便反复经 API 上传），构建前打补丁到 v2.12。
+      # 脚本幂等：main.py 已是 v2.12 时自动跳过。
+      - name: Patch main.py to v2.12
+        run: |
+          set -o pipefail
+          python tools/v212_patch.py 2>&1 | tee /tmp/patch.log
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -103,6 +110,10 @@ jobs:
       - name: Show build errors as annotations
         if: failure()
         run: |
+          if [ -f /tmp/patch.log ]; then
+            echo "--- patch log ---"
+            while IFS= read -r l; do echo "::error::${l:0:400}"; done < /tmp/patch.log
+          fi
           LOG=/tmp/build.log
           if [ ! -f "$LOG" ]; then
             echo "::error::build.log missing"
