@@ -1,0 +1,63 @@
+        try:
+            bridge = _qr_bridge()
+            bridge_ok = bool(bridge is not None and bridge.mlReady())
+            if ext != '.gif' and bridge_ok:
+                # v2.12 主路径：取帧 + 解码全在 Java/ML Kit，Python 只派 index
+                self._set_phase('ML Kit 逐帧')
+                _DUMP['dir'] = None
+                try:
+                    decode_video_via_bridge(path, rb, progress,
+                                            stride=_VIDEO_STRIDE, offset=0,
+                                            slots=_VIDEO_SLOTS)
+                    if not rb.is_done():
+                        # 半相位补扫：按 4 帧抽样可能正好错过某些码
+                        self._set_phase('ML Kit 补扫')
+                        decode_video_via_bridge(
+                            path, rb, progress, stride=_VIDEO_STRIDE,
+                            offset=max(1, _VIDEO_STRIDE // 2),
+                            slots=_VIDEO_SLOTS)
+                except Exception:
+                    import traceback
+                    traceback.print_exc()
+                    bridge_ok = False
+                    Clock.schedule_once(lambda dt: self._set_status(
+                        '桥接解码异常，回退通用流程…', CLR_SUB))
+
+            if ext == '.gif' or not bridge_ok:
+                used_parallel = False
+                if self._settings.get('parallel', True):
+                    try:
+                        decode_frames_parallel(make_iter, rb, progress)
+                        used_parallel = True
+                    except Exception:
+                        import traceback
+                        traceback.print_exc()
+                        Clock.schedule_once(lambda dt: self._set_status(
+                            '并行解码不可用，回退单线程…', CLR_SUB))
+                if not used_parallel:
+                    decode_frames_sequential(make_iter, rb, progress, bail_after=12)
+
+                # 二遍重扫（GIF / 桥不可用）：zbar 对 v33 密集码 0 命中，改 ML Kit
+                if not rb.is_done():
+                    Clock.schedule_once(lambda dt: self._set_status(
+                        '常规识别不足，改用 ML Kit 重扫…', CLR_SUB))
+                    rb2 = Rebuilder()
+                    self._rb = rb2
+                    self._set_phase('ML Kit 重扫')
+                    _DUMP['dir'] = _debug_dir()
+                    _DUMP['n'] = 0
+                    _DUMP['stats'] = []
+                    try:
+                        if ext == '.gif':
+                            decode_frames_sequential(make_iter, rb2, progress,
+                                                     mode='zxing', dedupe=False)
+                        else:
+                            decode_frames_pipelined(
+                                lambda: iter_video_frames(path, _VIDEO_STRIDE),
+                                rb2, progress, mode='zxing', dedupe=False)
+                    except Exception:
+                        import traceback
+                        traceback.print_exc()
+                    if rb2.progress()[0] > rb.progress()[0]:
+                        rb = rb2
+                        self._rb = rb

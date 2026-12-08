@@ -1,0 +1,60 @@
+def decode_video_via_bridge(path, rb, progress_cb, stride=_VIDEO_STRIDE,
+                            offset=0, slots=_VIDEO_SLOTS):
+    """视频解码（v2.12 主路径）：整条链路留在 Java。
+
+    Java 侧：MediaMetadataRetriever 取帧 → Bitmap → InputImage.fromBitmap → ML Kit。
+    Python 只发 index、收文本，省掉「Bitmap→JPEG→Python bytes→PIL 解码→再转
+    bytes→JNI」四次搬运（v2.11 只有 3.1 帧/秒的主因）。
+    并行：每个线程固定一个 slot（各自一个 MMR 实例），取帧串行、解码并行。
+    """
+    import concurrent.futures as cf
+
+    bridge = _qr_bridge()
+    if bridge is None:
+        raise RuntimeError('解码桥不可用')
+    n = int(bridge.openVideo(path, max(1, int(slots))) or 0)
+    if n <= 0:
+        raise RuntimeError('打开视频失败: %s' % _short(bridge.getLastError(), 90))
+
+    idxs = list(range(int(offset), n, max(1, int(stride))))
+    total = len(idxs)
+    if not idxs:
+        try:
+            bridge.closeVideo()
+        except Exception:
+            pass
+        return
+    lock = threading.Lock()
+    stop = threading.Event()
+    st = {'done': 0, 'hit': 0}
+
+    def _one(job):
+        k, i = job
+        if stop.is_set():
+            return
+        text = None
+        try:
+            text = bridge.decodeFrame(k % slots, i)
+        except Exception:
+            text = None
+        with lock:
+            st['done'] += 1
+            if text:
+                st['hit'] += 1
+                rb.feed(text)
+            if progress_cb:
+                progress_cb(st['done'], total)
+            if rb.is_done():
+                stop.set()
+
+    try:
+        with cf.ThreadPoolExecutor(max_workers=max(1, int(slots))) as ex:
+            list(ex.map(_one, [(k, i) for k, i in enumerate(idxs)]))
+    finally:
+        try:
+            bridge.closeVideo()
+        except Exception:
+            pass
+        _ZXING['tries'] = _ZXING.get('tries', 0) + st['done']
+        _ZXING['video'] = '%s: 取帧%d/命中%d' % (
+            ('主扫' if offset == 0 else '补扫%d' % offset), st['done'], st['hit'])
