@@ -11,7 +11,12 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 二维码解码桥（Java 侧，v2.12）。
+ * 二维码解码桥（Java 侧，v2.13）。
+ *
+ * 【v2.13】Barcode 的文本方法叫 getRawValue()，不是 getRawText()（v2.12 真机日志：
+ *    mlkit=fail:NoSuchMethodException ...Barcode.getRawText []）。本版所有反射签名
+ *    已对照 mlkit 17.3.0 的字节码逐项核对；initMl 逐项绑定、缺哪项报哪项；
+ *    selfTest 增加端到端自解码（zxing 现生成一张码 → ML Kit 解 → 比对）。
  *
  * 主力：ML Kit（com.google.mlkit:barcode-scanning，Google 工业级实现，离线模型）。
  * 兜底：zxing core（仅当 ML Kit 起不来；对 v33 密集码识别率极低，界面会提示）。
@@ -35,6 +40,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class QrBridge {
     private static final int MAX_SLOTS = 4;
+    private static final String SELF_TEXT = "QRSELFTEST12345";
     private static final Object[] SLOT_LOCKS = new Object[MAX_SLOTS];
 
     static {
@@ -62,7 +68,8 @@ public class QrBridge {
     private static Method mlProcess;          // BarcodeScanner.process(InputImage)
     private static Method mlFromBitmap;       // InputImage.fromBitmap(Bitmap,int)
     private static Method mlFromByteArray;    // InputImage.fromByteArray(byte[],int,int,int,int)
-    private static Method mlGetRawText;       // Barcode.getRawText()
+    private static Method mlGetRawValue;      // Barcode.getRawValue()
+    private static Method mlGetDisplayValue;  // Barcode.getDisplayValue()（兜底）
     private static Method mlAwait;            // Tasks.await(Task)
     private static Method mlAwaitT;           // Tasks.await(Task,long,TimeUnit)
     private static Method mlIsComplete;       // Task.isComplete()
@@ -173,12 +180,24 @@ public class QrBridge {
             inputImageCls = Class.forName("com.google.mlkit.vision.common.InputImage");
             bitmapCls = Class.forName("android.graphics.Bitmap");
 
-            // 精确签名：任何一处绑定错都会让每帧抛异常（v2.11 的教训）
-            mlProcess = scannerCls.getMethod("process", inputImageCls);
-            mlFromBitmap = inputImageCls.getMethod("fromBitmap", bitmapCls, int.class);
-            mlFromByteArray = inputImageCls.getMethod("fromByteArray", byte[].class,
-                    int.class, int.class, int.class, int.class);
-            mlGetRawText = barcode.getMethod("getRawText");
+            // 逐项绑定（签名已对照 17.3.0 的字节码核对），缺哪一项就记哪一项
+            mlProcess = bind(why, "process(InputImage)",
+                    scannerCls.getMethod("process", inputImageCls));
+            mlFromBitmap = bind(why, "fromBitmap",
+                    inputImageCls.getMethod("fromBitmap", bitmapCls, int.class));
+            mlFromByteArray = bind(why, "fromByteArray",
+                    inputImageCls.getMethod("fromByteArray", byte[].class,
+                            int.class, int.class, int.class, int.class));
+            try {
+                mlGetRawValue = barcode.getMethod("getRawValue");
+            } catch (Throwable t) {
+                why.append("getRawValue:").append(oneLine(t)).append(";");
+            }
+            try {
+                mlGetDisplayValue = barcode.getMethod("getDisplayValue");
+            } catch (Throwable ignored) {
+                mlGetDisplayValue = null;
+            }
             try {
                 mlAwaitT = tasksCls.getMethod("await", taskCls, long.class, TimeUnit.class);
             } catch (Throwable ignored) {
@@ -190,8 +209,8 @@ public class QrBridge {
                 mlAwait = null;
             }
             if (mlAwait == null && mlAwaitT == null) {
-                mlIsComplete = taskCls.getMethod("isComplete");
-                mlGetResult = taskCls.getMethod("getResult");
+                mlIsComplete = bind(why, "isComplete", taskCls.getMethod("isComplete"));
+                mlGetResult = bind(why, "getResult", taskCls.getMethod("getResult"));
             }
             try {
                 mlFmtNv21 = inputImageCls.getField("IMAGE_FORMAT_NV21").getInt(null);
@@ -223,6 +242,13 @@ public class QrBridge {
             if (mlScanner == null) {
                 why.append("scanner_null;");
             }
+            // 必需项缺失 → 视为不可用（原因会原样进日志，不再带病硬跑）
+            if (mlProcess == null || mlFromBitmap == null
+                    || (mlGetRawValue == null && mlGetDisplayValue == null)
+                    || (mlAwait == null && mlAwaitT == null && mlGetResult == null)) {
+                mlScanner = null;
+                why.append("missing-required;");
+            }
         } catch (Throwable t) {
             mlScanner = null;
             why.append(oneLine(t));
@@ -230,6 +256,13 @@ public class QrBridge {
         if (mlScanner == null) {
             mlErr = why.length() == 0 ? "unknown" : why.toString();
         }
+    }
+
+    private static Method bind(StringBuilder why, String name, Method m) {
+        if (m == null) {
+            why.append(name).append(":null;");
+        }
+        return m;
     }
 
     private static synchronized void initBitmapMethods() {
@@ -250,7 +283,7 @@ public class QrBridge {
 
     /**
      * 自检：初始化 zxing / ML Kit 并绑定视频相关方法，返回
-     * "ok: zxing=ok mlkit=ok(InputImage,bmp)" 之类的可读串。
+     * "ok: zxing=ok mlkit=ok process=InputImage" 之类的可读串。
      */
     public String selfTest() {
         String zx;
@@ -263,13 +296,72 @@ public class QrBridge {
         }
         initMl();
         initBitmapMethods();
-        ml = (mlScanner != null)
-                ? ("ok(" + (mlProcess != null ? mlProcess.getParameterTypes()[0].getSimpleName() : "?")
-                    + (bmpCreateScaled != null ? ",bmp" : "") + ")")
-                : ("fail:" + mlErr);
-        String detail = "zxing=" + zx + " mlkit=" + ml;
+        ml = (mlScanner != null) ? "ok" : ("fail:" + mlErr);
+        String self = "skip";
+        if (mlScanner != null) {
+            // 自解码放子线程：Tasks.await 不允许在 Android 主线程调用
+            final String[] res = new String[] {"timeout"};
+            Thread th = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    res[0] = selfDecode();
+                }
+            });
+            th.start();
+            try {
+                th.join(2500);   // 预热跑在 Android UI 线程，不能久等（ANR）
+            } catch (InterruptedException ignored) {
+            }
+            self = res[0];
+        }
+        String detail = "zxing=" + zx + " mlkit=" + ml + " self=" + self;
         return (mlScanner != null) ? ("ok: " + detail)
                 : ((zx.startsWith("ok")) ? ("warn: " + detail) : ("fail: " + detail));
+    }
+
+    /** 端到端自检：zxing 现生成一张二维码 Bitmap → ML Kit 解 → 比对文本。 */
+    private String selfDecode() {
+        Object bmp = null;
+        try {
+            Class<?> writerCls = Class.forName("com.google.zxing.qrcode.QRCodeWriter");
+            Object writer = writerCls.getConstructor().newInstance();
+            Class<?> fmtCls = Class.forName("com.google.zxing.BarcodeFormat");
+            Object qrFmt = fmtCls.getField("QR_CODE").get(null);
+            Object matrix = writerCls
+                    .getMethod("encode", String.class, fmtCls, int.class, int.class)
+                    .invoke(writer, SELF_TEXT, qrFmt, 240, 240);
+            Class<?> matrixCls = Class.forName("com.google.zxing.common.BitMatrix");
+            Method get = matrixCls.getMethod("get", int.class, int.class);
+            int w = ((Integer) matrixCls.getMethod("getWidth").invoke(matrix)).intValue();
+            int h = ((Integer) matrixCls.getMethod("getHeight").invoke(matrix)).intValue();
+            int[] px = new int[w * h];
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    boolean on = ((Boolean) get.invoke(matrix, x, y)).booleanValue();
+                    px[y * w + x] = on ? 0xFF000000 : 0xFFFFFFFF;
+                }
+            }
+            Class<?> cfgCls = Class.forName("android.graphics.Bitmap$Config");
+            Object cfg = cfgCls.getField("ARGB_8888").get(null);
+            bmp = bitmapCls.getMethod("createBitmap", int[].class, int.class, int.class, cfgCls)
+                    .invoke(null, px, w, h, cfg);
+            long t0 = System.currentTimeMillis();
+            String text = decodeBitmap(bmp, "self");
+            long ms = System.currentTimeMillis() - t0;
+            if (SELF_TEXT.equals(text)) {
+                return "ok(" + ms + "ms)";
+            }
+            return "fail(text=" + text + " err=" + lastError + ")";
+        } catch (Throwable t) {
+            return "fail:" + oneLine(t);
+        } finally {
+            if (bmp != null && bmpRecycle != null) {
+                try {
+                    bmpRecycle.invoke(bmp);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     private static String oneLine(Throwable t) {
@@ -554,7 +646,7 @@ public class QrBridge {
             Object task = mlProcess.invoke(mlScanner, img);
             Object res = awaitTask(task);
             String t = firstText(res);
-            if (t == null) {
+            if (t == null && lastError.length() == 0) {
                 lastError = "notfound";
             }
             return t;
@@ -581,13 +673,22 @@ public class QrBridge {
         return mlGetResult.invoke(task);
     }
 
-    private static String firstText(Object res) throws Throwable {
+    private static String firstText(Object res) {
         if (!(res instanceof List)) {
             return null;
         }
         List<?> list = (List<?>) res;
         for (int i = 0; i < list.size(); i++) {
-            Object t = mlGetRawText.invoke(list.get(i));
+            Object t = null;
+            try {
+                if (mlGetRawValue != null) {
+                    t = mlGetRawValue.invoke(list.get(i));
+                } else if (mlGetDisplayValue != null) {
+                    t = mlGetDisplayValue.invoke(list.get(i));
+                }
+            } catch (Throwable ignored) {
+                t = null;
+            }
             if (t instanceof String && ((String) t).length() > 0) {
                 return (String) t;
             }
