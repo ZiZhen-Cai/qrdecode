@@ -1,6 +1,9 @@
         try:
             bridge = _qr_bridge()
-            bridge_ok = bool(bridge is not None and bridge.mlReady())
+            warm = str(_BRIDGE.get('warm') or '')
+            # 自解码明确失败（ML Kit 真跑了却读不出）才判定不可用；超时/生成测试码失败不算
+            bridge_ok = bool(bridge is not None and bridge.mlReady()
+                             and 'self=fail(text=' not in warm)
             if ext != '.gif' and bridge_ok:
                 # v2.12 主路径：取帧 + 解码全在 Java/ML Kit，Python 只派 index
                 self._set_phase('ML Kit 逐帧')
@@ -24,6 +27,16 @@
                         '桥接解码异常，回退通用流程…', CLR_SUB))
 
             if ext == '.gif' or not bridge_ok:
+                if ext != '.gif':
+                    # 视频没有 ML Kit 就没有能用的解码器（zxing 对 v33 密集码≈0 命中），
+                    # 直接把原因报出来，不再空跑几分钟
+                    why = _short('%s ｜ %s' % (
+                        _BRIDGE.get('warm') or _ZXING.get('load_err') or '未知',
+                        (bridge.getLastError() if bridge is not None else '')), 260)
+                    log = self._dump_debug('解码失败(解码器不可用)', rb, path)
+                    Clock.schedule_once(lambda dt: self._fail(
+                        '解码器不可用，无法解码视频：\n%s\n诊断日志: %s' % (why, log)))
+                    return
                 used_parallel = False
                 if self._settings.get('parallel', True):
                     try:
